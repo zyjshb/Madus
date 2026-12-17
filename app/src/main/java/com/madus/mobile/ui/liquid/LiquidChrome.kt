@@ -85,7 +85,6 @@ private val liquidTabs = listOf(
     LiquidTab(RootTab.Home, Icons.Outlined.Home, Icons.Filled.Home, "首页"),
     LiquidTab(RootTab.Search, Icons.Outlined.Search, Icons.Filled.Search, "搜索"),
     LiquidTab(RootTab.Recommend, Icons.Outlined.Album, Icons.Filled.Album, "电台"),
-    LiquidTab(RootTab.Together, Icons.Outlined.Headphones, Icons.Filled.Headphones, "一起听"),
     LiquidTab(RootTab.Library, Icons.Outlined.LibraryMusic, Icons.Filled.LibraryMusic, "曲库"),
     LiquidTab(RootTab.Me, Icons.Outlined.Person, Icons.Filled.Person, "我的"),
 )

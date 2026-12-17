@@ -12,9 +12,9 @@ android {
         applicationId = "com.madus.mobile"
         minSdk = 26
         targetSdk = 35
-        // 1.22.4：新增纯 B 站「一起听」Tab，支持同步听歌/看视频、WebRTC 开麦对话与聊天
-        versionCode = 327
-        versionName = "1.22.4"
+        // 1.22.6：房间全员可点歌；新增听歌/看视频模式切换并同步视频模式
+        versionCode = 329
+        versionName = "1.22.6"
         vectorDrawables.useSupportLibrary = true
     }
 

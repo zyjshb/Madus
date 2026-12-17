@@ -8,7 +8,7 @@ import org.json.JSONObject
 
 enum class TogetherControlMode(val wireValue: String, val label: String) {
     HOST_ONLY("host_only", "仅房主控制"),
-    EVERYONE("everyone", "全员可控制"),
+    EVERYONE("everyone", "全员可点歌"),
     ;
 
     companion object {
@@ -119,7 +119,7 @@ data class TogetherUiState(
     val selfUserId: String = "",
     val selfNickname: String = "",
     val hostId: String = "",
-    val controlMode: TogetherControlMode = TogetherControlMode.HOST_ONLY,
+    val controlMode: TogetherControlMode = TogetherControlMode.EVERYONE,
     val maxMembers: Int = 8,
     val members: List<TogetherMember> = emptyList(),
     val chatMessages: List<TogetherChatMessage> = emptyList(),
@@ -141,12 +141,18 @@ data class TogetherUiState(
     val showVolumeDrawer: Boolean = false,
     val danmakuEnabled: Boolean = true,
     val recentRooms: List<RecentRoomEntry> = emptyList(),
+    /** 房主端本地连播队列；访客通过房间同步逐首收到 change_media */
+    val roomQueue: List<Track> = emptyList(),
+    val roomQueueIndex: Int = -1,
+    val roomQueueTitle: String = "",
     val errorBanner: String? = null,
     val statusNotice: String? = null,
     val roomClosedReason: String? = null,
 ) {
     val isHost: Boolean get() = selfUserId.isNotBlank() && selfUserId == hostId
     val canControl: Boolean get() = isHost || controlMode == TogetherControlMode.EVERYONE
+    val hasNextInQueue: Boolean
+        get() = roomQueue.isNotEmpty() && roomQueueIndex in 0 until roomQueue.lastIndex
 }
 
 const val DEFAULT_TOGETHER_SERVER_URL = "http://1.14.70.149:8080"
@@ -156,7 +162,7 @@ const val DEFAULT_TOGETHER_SERVER_URL = "http://1.14.70.149:8080"
  * 各端依据自己的登录 Cookie、画质/音视频切换状态本地调用 [com.madus.mobile.data.BilibiliApi.resolvePlayUrl] 取流。
  */
 object TogetherMediaCodec {
-    fun encodeTrack(track: Track): TogetherMediaPayload {
+    fun encodeTrack(track: Track, videoMode: Boolean = false): TogetherMediaPayload {
         val bv = track.bvid.trim()
         val cid = track.cid.trim()
         val aid = track.aid.trim()
@@ -170,6 +176,7 @@ object TogetherMediaCodec {
                     if (track.title.isNotBlank()) appendQueryParameter("title", track.title.take(120))
                     if (track.artist.isNotBlank()) appendQueryParameter("artist", track.artist.take(60))
                     if (!track.coverUrl.isNullOrBlank()) appendQueryParameter("cover", track.coverUrl)
+                    if (videoMode) appendQueryParameter("video", "1")
                 }
                 .build()
                 .toString()
@@ -188,6 +195,14 @@ object TogetherMediaCodec {
             durationSec = durationSec,
             source = sourceTag,
         )
+    }
+
+    fun isVideoRequested(rawUrl: String?): Boolean {
+        val raw = rawUrl?.trim().orEmpty()
+        if (raw.isBlank() || !raw.startsWith("bili://", ignoreCase = true)) return false
+        return runCatching {
+            Uri.parse(raw).getBooleanQueryParameter("video", false)
+        }.getOrDefault(false)
     }
 
     fun decodeTrack(info: TogetherPlaybackInfo): Track? {

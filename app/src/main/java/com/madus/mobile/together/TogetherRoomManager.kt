@@ -63,6 +63,8 @@ class TogetherRoomManager(
             scope.launch {
                 val turnPromise = wsClient.fetchIceServers(_ui.value.serverUrl)
                 val isFirstJoin = !_ui.value.isJoined
+                val selfIsHost = state.selfUserId.isNotBlank() && state.selfUserId == state.hostId
+                val videoWanted = TogetherMediaCodec.isVideoRequested(state.playback.videoUrl)
                 _ui.update { cur ->
                     cur.copy(
                         connectionState = TogetherConnectionState.CONNECTED,
@@ -71,14 +73,24 @@ class TogetherRoomManager(
                         roomId = state.roomId,
                         selfUserId = state.selfUserId,
                         hostId = state.hostId,
-                        controlMode = state.controlMode,
+                        // 新版房间默认全员可点歌；旧房间若为仅房主，房主进入后立即自动切换
+                        controlMode = if (selfIsHost && state.controlMode != TogetherControlMode.EVERYONE) {
+                            TogetherControlMode.EVERYONE
+                        } else {
+                            state.controlMode
+                        },
                         maxMembers = state.maxMembers,
                         members = state.members,
                         chatMessages = state.chatHistory.ifEmpty { cur.chatMessages },
                         playback = state.playback,
+                        videoExpanded = videoWanted,
                         roomClosedReason = null,
                         errorBanner = null,
                     )
+                }
+
+                if (selfIsHost && state.controlMode != TogetherControlMode.EVERYONE) {
+                    wsClient.sendControlMode(TogetherControlMode.EVERYONE)
                 }
 
                 // 初始化语音引擎（即使用户先闭麦，也能收听队友说话）
@@ -117,6 +129,9 @@ class TogetherRoomManager(
             if (nickname.isNotBlank()) {
                 appendSystemMessage("$nickname 离开了房间")
             }
+            if (newHostId != null && newHostId == _ui.value.selfUserId) {
+                ensureEveryoneCanControl()
+            }
             voiceEngine?.syncMembers(_ui.value.members, _ui.value.selfUserId)
         }
 
@@ -129,6 +144,9 @@ class TogetherRoomManager(
             }
             if (nickname.isNotBlank()) {
                 appendSystemMessage("$nickname 成为新房主")
+            }
+            if (hostId == _ui.value.selfUserId) {
+                ensureEveryoneCanControl()
             }
         }
 
@@ -144,7 +162,27 @@ class TogetherRoomManager(
                     playbackRate = action.playbackRate,
                 )
             }
-            _ui.update { it.copy(playback = nextPb) }
+            val isSelfChange = action.action == "change_media" &&
+                action.byUserId == _ui.value.selfUserId
+            val isMediaChange = action.action == "change_media" && action.mediaInfo != null
+            val videoWanted = TogetherMediaCodec.isVideoRequested(nextPb.videoUrl)
+            _ui.update { cur ->
+                val base = if (isMediaChange && !isSelfChange) {
+                    // 其他人点播/切歌后，清掉本地旧队列，避免房主在曲终时误播自己上一份队列
+                    cur.copy(
+                        roomQueue = emptyList(),
+                        roomQueueIndex = -1,
+                        roomQueueTitle = "",
+                    )
+                } else {
+                    cur
+                }
+                base.copy(
+                    playback = nextPb,
+                    // 点歌时若选择了视频模式，通过媒体 URL 的 video=1 标记同步给全房间
+                    videoExpanded = if (isMediaChange) videoWanted else base.videoExpanded,
+                )
+            }
 
             if (action.action == "change_media") {
                 val label = nextPb.title ?: nextPb.bvid.ifBlank { "新曲目" }
@@ -175,11 +213,13 @@ class TogetherRoomManager(
             val mergedMembers = members.map { m ->
                 m.copy(isAway = m.isAway || (prevAway[m.userId] == true))
             }
+            val videoWanted = TogetherMediaCodec.isVideoRequested(mergedPlayback.videoUrl)
             _ui.update {
                 it.copy(
                     playback = mergedPlayback,
                     members = mergedMembers,
                     connectionState = TogetherConnectionState.CONNECTED,
+                    videoExpanded = if (urlChanged) videoWanted else it.videoExpanded,
                 )
             }
             if (urlChanged) {
@@ -233,10 +273,21 @@ class TogetherRoomManager(
         }
 
         override fun onControlModeChanged(mode: TogetherControlMode, byNickname: String) {
-            _ui.update { it.copy(controlMode = mode) }
-            appendSystemMessage(
-                if (byNickname.isNotBlank()) "$byNickname 切换为「${mode.label}」" else "房间模式：${mode.label}",
-            )
+            val cur = _ui.value
+            if (cur.isHost && mode == TogetherControlMode.HOST_ONLY) {
+                // 房间统一保持全员可点歌
+                if (cur.controlMode != TogetherControlMode.EVERYONE) {
+                    _ui.update { it.copy(controlMode = TogetherControlMode.EVERYONE) }
+                }
+                wsClient.sendControlMode(TogetherControlMode.EVERYONE)
+                return
+            }
+            if (cur.controlMode != mode) {
+                _ui.update { it.copy(controlMode = mode) }
+                appendSystemMessage(
+                    if (byNickname.isNotBlank()) "$byNickname 切换为「${mode.label}」" else "房间模式：${mode.label}",
+                )
+            }
         }
 
         override fun onRtcOffer(fromUserId: String, sdpType: String, sdp: String) {
@@ -356,6 +407,9 @@ class TogetherRoomManager(
                 errorBanner = null,
                 roomClosedReason = null,
                 playback = TogetherPlaybackInfo(),
+                roomQueue = emptyList(),
+                roomQueueIndex = -1,
+                roomQueueTitle = "",
             )
         }
 
@@ -576,29 +630,83 @@ class TogetherRoomManager(
     }
 
     fun toggleControlMode() {
+        ensureEveryoneCanControl()
+    }
+
+    private fun ensureEveryoneCanControl() {
         val cur = _ui.value
         if (!cur.isHost) return
-        val next = if (cur.controlMode == TogetherControlMode.HOST_ONLY) {
-            TogetherControlMode.EVERYONE
-        } else {
-            TogetherControlMode.HOST_ONLY
+        if (cur.controlMode != TogetherControlMode.EVERYONE) {
+            _ui.update { it.copy(controlMode = TogetherControlMode.EVERYONE) }
         }
-        wsClient.sendControlMode(next)
+        if (cur.isJoined) {
+            wsClient.sendControlMode(TogetherControlMode.EVERYONE)
+        }
     }
 
     fun pickTrack(track: Track) {
-        val cur = _ui.value
-        if (!cur.isJoined) return
-        if (!cur.canControl) {
-            _ui.update { it.copy(errorBanner = "当前仅房主可点歌或切歌") }
+        startTrack(
+            track = track,
+            queue = emptyList(),
+            queueIndex = -1,
+            queueTitle = "",
+            videoMode = _ui.value.videoExpanded,
+        )
+    }
+
+    /** 任一成员从歌单/收藏夹一键连播：写入本地队列，并同步第一首给全房间 */
+    fun playQueue(
+        tracks: List<Track>,
+        startIndex: Int = 0,
+        queueTitle: String = "",
+        videoMode: Boolean = false,
+    ) {
+        val playable = tracks.filter { it.bvid.isNotBlank() || !it.streamUrl.isNullOrBlank() }
+        if (playable.isEmpty()) {
+            _ui.update { it.copy(errorBanner = "该歌单暂无 B 站可点播曲目") }
             return
         }
+        if (!_ui.value.isJoined) return
+        val safeIndex = startIndex.coerceIn(0, playable.lastIndex)
+        startTrack(
+            track = playable[safeIndex],
+            queue = playable,
+            queueIndex = safeIndex,
+            queueTitle = queueTitle,
+            videoMode = videoMode,
+        )
+    }
+
+    fun skipToNext() {
+        val cur = _ui.value
+        if (!cur.isJoined) return
+        if (cur.roomQueue.isEmpty() || !cur.hasNextInQueue) return
+        val nextIndex = cur.roomQueueIndex + 1
+        val next = cur.roomQueue.getOrNull(nextIndex) ?: return
+        startTrack(
+            track = next,
+            queue = cur.roomQueue,
+            queueIndex = nextIndex,
+            queueTitle = cur.roomQueueTitle,
+            videoMode = cur.videoExpanded,
+        )
+    }
+
+    private fun startTrack(
+        track: Track,
+        queue: List<Track>,
+        queueIndex: Int,
+        queueTitle: String,
+        videoMode: Boolean,
+    ) {
+        val cur = _ui.value
+        if (!cur.isJoined) return
         if (track.bvid.isBlank() && track.streamUrl.isNullOrBlank()) {
             _ui.update { it.copy(errorBanner = "该曲目缺少 B 站稿件信息") }
             return
         }
 
-        val media = TogetherMediaCodec.encodeTrack(track)
+        val media = TogetherMediaCodec.encodeTrack(track, videoMode = videoMode)
         val serverNow = System.currentTimeMillis() + cur.serverClockOffsetMs
         val newPb = TogetherPlaybackInfo(
             videoUrl = media.videoUrl,
@@ -614,7 +722,17 @@ class TogetherRoomManager(
             cid = track.cid,
             track = track,
         )
-        _ui.update { it.copy(playback = newPb, errorBanner = null) }
+        _ui.update {
+            it.copy(
+                playback = newPb,
+                errorBanner = null,
+                localIsLoading = true,
+                roomQueue = queue,
+                roomQueueIndex = queueIndex,
+                roomQueueTitle = queueTitle,
+                videoExpanded = videoMode,
+            )
+        }
         wsClient.sendSyncAction("change_media", mediaPayload = media)
         wsClient.sendSyncAction("play", currentTimeSec = 0.0)
         handlePlaybackChanged(newPb, forceReload = true, enrichedSeed = track)
@@ -870,10 +988,23 @@ class TogetherRoomManager(
                 }
 
                 if (cur.playback.isPlaying) {
-                    // 若曲终附近则停留在结尾不硬追
+                    // 曲终：房主端自动切到本地队列下一首，并通过房间同步发给所有人
                     if (durMs > 1_000L && boundedExpected >= durMs - 400L) {
                         if (playing && posMs >= durMs - 300L) {
                             withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Pause) }
+                            if (cur.canControl && cur.hasNextInQueue) {
+                                val nextIndex = cur.roomQueueIndex + 1
+                                val next = cur.roomQueue.getOrNull(nextIndex)
+                                if (next != null) {
+                                    startTrack(
+                                        track = next,
+                                        queue = cur.roomQueue,
+                                        queueIndex = nextIndex,
+                                        queueTitle = cur.roomQueueTitle,
+                                        videoMode = cur.videoExpanded,
+                                    )
+                                }
+                            }
                         }
                         continue
                     }

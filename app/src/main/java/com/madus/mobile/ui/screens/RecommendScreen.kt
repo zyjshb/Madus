@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MusicNote
@@ -135,6 +136,8 @@ fun RecommendScreen(
     onFullscreen: () -> Unit = {},
     onOpenUp: () -> Unit = {},
     onOpenNowPlaying: () -> Unit = {},
+    onOpenTogether: () -> Unit = {},
+    togetherJoined: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var showMusicTaste by rememberSaveable { mutableStateOf(false) }
@@ -201,6 +204,8 @@ fun RecommendScreen(
                     onImmersive()
                 },
                 onOpenUp = onOpenUp,
+                onOpenTogether = onOpenTogether,
+                togetherJoined = togetherJoined,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -309,6 +314,8 @@ private fun RadioPanel(
     onVideoModeChange: (Boolean) -> Unit = {},
     onFullscreen: () -> Unit = {},
     onOpenUp: () -> Unit = {},
+    onOpenTogether: () -> Unit = {},
+    togetherJoined: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val track = playback.current
@@ -583,7 +590,7 @@ private fun RadioPanel(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "更多 · 全屏/收藏/评论…",
+                    text = "更多 · 一起听/全屏/收藏/评论…",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -605,6 +612,13 @@ private fun RadioPanel(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    SecondaryAction(
+                        icon = Icons.Default.Headphones,
+                        label = if (togetherJoined) "返回一起听" else "一起听",
+                        onClick = onOpenTogether,
+                        active = togetherJoined,
+                        contentDescription = if (togetherJoined) "返回一起听房间" else "进入一起听房间",
+                    )
                     SecondaryAction(
                         icon = Icons.Default.Fullscreen,
                         label = "全屏",
@@ -685,7 +699,7 @@ private fun RadioPanel(
                     )
                 }
                 Text(
-                    text = "菜单可左右滑 · 点此或下滑收起",
+                    text = "菜单可左右滑 · 一起听在菜单最前 · 点此或下滑收起",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier

@@ -125,12 +125,11 @@ private data class TabItem(
     val icon: ImageVector,
 )
 
-/** 6 栏均衡导航：首页 · 搜索 · 推荐 · 一起听 · 曲库 · 我的 */
+/** 5 栏均衡导航：首页 · 搜索 · 推荐 · 曲库 · 我的（一起听入口在推荐页上拉菜单） */
 private val classicTabs = listOf(
     TabItem(RootTab.Home, Icons.Outlined.Home),
     TabItem(RootTab.Search, Icons.Outlined.Search),
     TabItem(RootTab.Recommend, Icons.Outlined.Album),
-    TabItem(RootTab.Together, Icons.Outlined.Headphones),
     TabItem(RootTab.Library, Icons.Outlined.LibraryMusic),
     TabItem(RootTab.Me, Icons.Outlined.Person),
 )
@@ -147,11 +146,11 @@ fun MadusRoot(
     val onRecommend = route == RootTab.Recommend.route
     val onTogetherJoined = route == RootTab.Together.route && togetherState.isJoined
     val onPlaylist = route == Routes.PLAYLIST
-    // 根 Tab 显示底栏；进入一起听房间内部后隐藏底栏给聊天与键盘留全高空间
+    // 根 Tab 显示底栏；一起听页面（大厅/房间）都隐藏底栏，给聊天与键盘留全高空间
     val showTabChrome = route != null &&
         route in RootTab.routes &&
         route != Routes.FULLSCREEN_VIDEO &&
-        !onTogetherJoined
+        route != RootTab.Together.route
 
     val home by vm.home.collectAsStateWithLifecycle()
     val search by vm.search.collectAsStateWithLifecycle()
@@ -711,6 +710,8 @@ fun MadusRoot(
                         onOpenNowPlaying = {
                             nav.navigate(Routes.NOW_PLAYING) { launchSingleTop = true }
                         },
+                        onOpenTogether = { selectRootTab(RootTab.Together) },
+                        togetherJoined = togetherState.isJoined,
                     )
                 }
                 composable(RootTab.Together.route) {
@@ -735,6 +736,12 @@ fun MadusRoot(
                         onLeaveRoom = tm::leaveRoom,
                         onUpdateServerUrl = tm::updateServerUrl,
                         onPickTrack = tm::pickTrack,
+                        onPlayQueue = { tracks, index, title, videoMode ->
+                            tm.playQueue(tracks, index, title, videoMode)
+                        },
+                        onSkipNext = tm::skipToNext,
+                        onImportPlaylist = { vm.openImportPlaylistSheet() },
+                        onExitLobby = { selectRootTab(RootTab.Recommend) },
                         onTogglePlayPause = tm::togglePlayPause,
                         onSeekToMs = tm::seekToMs,
                         onToggleVideoExpanded = tm::toggleVideoExpanded,

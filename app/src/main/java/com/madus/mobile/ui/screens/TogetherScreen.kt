@@ -63,6 +63,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
@@ -107,7 +108,6 @@ import com.madus.mobile.domain.Track
 import com.madus.mobile.together.DEFAULT_TOGETHER_SERVER_URL
 import com.madus.mobile.together.TogetherChatMessage
 import com.madus.mobile.together.TogetherConnectionState
-import com.madus.mobile.together.TogetherControlMode
 import com.madus.mobile.together.TogetherMember
 import com.madus.mobile.together.TogetherUiState
 import com.madus.mobile.ui.components.BiliPlayerSurface
@@ -135,6 +135,10 @@ fun TogetherScreen(
     onLeaveRoom: () -> Unit,
     onUpdateServerUrl: (String) -> Unit,
     onPickTrack: (Track) -> Unit,
+    onPlayQueue: (List<Track>, Int, String, Boolean) -> Unit,
+    onSkipNext: () -> Unit,
+    onImportPlaylist: () -> Unit,
+    onExitLobby: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekToMs: (Long) -> Unit,
     onToggleVideoExpanded: () -> Unit,
@@ -156,6 +160,7 @@ fun TogetherScreen(
             currentSoloTrack = currentSoloTrack,
             onJoinRoom = onJoinRoom,
             onUpdateServerUrl = onUpdateServerUrl,
+            onExitLobby = onExitLobby,
             onClearError = onClearError,
             modifier = modifier,
         )
@@ -166,6 +171,9 @@ fun TogetherScreen(
             onMinimizeRoom = onMinimizeRoom,
             onLeaveRoom = onLeaveRoom,
             onPickTrack = onPickTrack,
+            onPlayQueue = onPlayQueue,
+            onSkipNext = onSkipNext,
+            onImportPlaylist = onImportPlaylist,
             onTogglePlayPause = onTogglePlayPause,
             onSeekToMs = onSeekToMs,
             onToggleVideoExpanded = onToggleVideoExpanded,
@@ -190,6 +198,7 @@ private fun TogetherLobby(
     currentSoloTrack: Track?,
     onJoinRoom: (roomId: String, nickname: String, password: String?, initialTrack: Track?) -> Unit,
     onUpdateServerUrl: (String) -> Unit,
+    onExitLobby: () -> Unit,
     onClearError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -230,6 +239,17 @@ private fun TogetherLobby(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            IconButton(
+                onClick = onExitLobby,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "返回推荐",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
             Column(Modifier.weight(1f)) {
                 if (liquid) {
                     CanvasKicker("B 站同步 · 开麦对话")
@@ -504,6 +524,9 @@ private fun TogetherRoomStage(
     onMinimizeRoom: () -> Unit,
     onLeaveRoom: () -> Unit,
     onPickTrack: (Track) -> Unit,
+    onPlayQueue: (List<Track>, Int, String, Boolean) -> Unit,
+    onSkipNext: () -> Unit,
+    onImportPlaylist: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekToMs: (Long) -> Unit,
     onToggleVideoExpanded: () -> Unit,
@@ -626,13 +649,11 @@ private fun TogetherRoomStage(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (state.isHost) {
-                TogetherSmallChip(
-                    label = if (state.controlMode == TogetherControlMode.HOST_ONLY) "仅房主" else "全员点歌",
-                    onClick = onToggleControlMode,
-                )
-                Spacer(Modifier.width(6.dp))
-            }
+            TogetherSmallChip(
+                label = "全员可点歌",
+                onClick = { if (state.isHost) onToggleControlMode() },
+            )
+            Spacer(Modifier.width(6.dp))
             Text(
                 text = "退房",
                 style = MaterialTheme.typography.labelLarge,
@@ -723,12 +744,27 @@ private fun TogetherRoomStage(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = track?.artist?.takeIf { it.isNotBlank() }
-                                    ?: if (state.canControl) "点「选歌」挑一首 B 站音乐或视频" else "等待房主点播 B 站歌曲",
+                                    ?: "点「点歌」从搜索、歌单或 B 站收藏快速连播",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (state.roomQueue.isNotEmpty()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = buildString {
+                                        append("队列 ${state.roomQueueIndex + 1}/${state.roomQueue.size}")
+                                        if (state.roomQueueTitle.isNotBlank()) {
+                                            append(" · ${state.roomQueueTitle}")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
                         if (!state.playback.videoUrl.isNullOrBlank()) {
@@ -789,6 +825,13 @@ private fun TogetherRoomStage(
                                             active = state.playback.isPlaying,
                                             onClick = onTogglePlayPause,
                                         )
+                                        if (state.hasNextInQueue) {
+                                            TogetherSmallChip(
+                                                label = "下一首",
+                                                icon = Icons.Default.SkipNext,
+                                                onClick = onSkipNext,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1121,6 +1164,8 @@ private fun TogetherRoomStage(
         TogetherPickSongSheet(
             recentTracks = recentTracks,
             onPick = onPickTrack,
+            onPlayQueue = onPlayQueue,
+            onImportPlaylist = onImportPlaylist,
             onDismiss = { showSongSheet = false },
         )
     }

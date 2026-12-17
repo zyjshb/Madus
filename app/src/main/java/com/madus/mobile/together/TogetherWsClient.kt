@@ -526,6 +526,13 @@ class TogetherWsClient(
                     byNickname = payload.optString("byNickname", ""),
                 )
             }
+            "ROOM_SETTINGS" -> {
+                // 服务端广播房间设置（例如房主切换控制模式）时不会附带 byNickname
+                listener.onControlModeChanged(
+                    mode = TogetherControlMode.fromWire(payload.optString("controlMode")),
+                    byNickname = payload.optString("byNickname", ""),
+                )
+            }
             "RTC_OFFER" -> {
                 val from = payload.optString("fromUserId", senderId)
                 val sdpObj = payload.optJSONObject("sdp") ?: return
