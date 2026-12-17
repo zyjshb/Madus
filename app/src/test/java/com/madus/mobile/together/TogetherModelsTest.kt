@@ -58,4 +58,122 @@ class TogetherModelsTest {
 
         assertNull(TogetherMediaCodec.decodeTrack(TogetherPlaybackInfo(videoUrl = "")))
     }
+
+    @Test
+    fun `TogetherClockCalibrator selects min RTT sample and ignores latency spikes`() {
+        val cal = TogetherClockCalibrator(maxSamples = 5)
+        // Normal sample: RTT = 20ms, client=1000, server=1050 -> offset = 1050 - (1000 + 10) = +40
+        assertEquals(40L, cal.recordSample(clientTimeMs = 1_000L, serverTimeMs = 1_050L, nowMs = 1_020L))
+        // Spike sample: RTT = 500ms, skewed offset -> should still return +40 from min-RTT sample
+        assertEquals(40L, cal.recordSample(clientTimeMs = 2_000L, serverTimeMs = 2_500L, nowMs = 2_500L))
+        // Better sample: RTT = 10ms, client=3000, server=3035 -> offset = 3035 - (3000 + 5) = +30
+        assertEquals(30L, cal.recordSample(clientTimeMs = 3_000L, serverTimeMs = 3_035L, nowMs = 3_010L))
+    }
+
+    @Test
+    fun `mergeHeartbeatMembers preserves host, away, and joinedAt`() {
+        val current = listOf(
+            TogetherMember(userId = "u_1", nickname = "房主", isHost = true, isAway = true, joinedAt = 100L),
+            TogetherMember(userId = "u_2", nickname = "成员", isHost = false, isAway = false, joinedAt = 200L),
+        )
+        val incoming = listOf(
+            TogetherMember(userId = "u_1", nickname = "房主", isHost = false, isMuted = true),
+            TogetherMember(userId = "u_2", nickname = "成员", isHost = false, isSpeaking = true),
+        )
+        val merged = TogetherRoomManager.mergeHeartbeatMembers(current, incoming, hostId = "u_1")
+        assertEquals(2, merged.size)
+        assertTrue(merged[0].isHost)
+        assertTrue(merged[0].isAway)
+        assertTrue(merged[0].isMuted)
+        assertEquals(100L, merged[0].joinedAt)
+        assertTrue(merged[1].isSpeaking)
+        assertEquals(200L, merged[1].joinedAt)
+    }
+
+    @Test
+    fun `TogetherSyncDrift handles deadzone, nudge, seek, convergence restore, and grace window`() {
+        // Inside grace window -> None even on huge drift
+        assertEquals(
+            TogetherSyncDrift.Decision.None,
+            TogetherSyncDrift.evaluate(
+                localPosMs = 0L,
+                expectedMs = 10_000L,
+                isPlaying = true,
+                baseRate = 1.0f,
+                rateCorrectionActive = false,
+                inGraceWindow = true,
+                canSeekNow = true,
+            ),
+        )
+
+        // Deadzone (<= 450ms) -> None
+        assertEquals(
+            TogetherSyncDrift.Decision.None,
+            TogetherSyncDrift.evaluate(
+                localPosMs = 10_300L,
+                expectedMs = 10_000L,
+                isPlaying = true,
+                baseRate = 1.0f,
+                rateCorrectionActive = false,
+                inGraceWindow = false,
+                canSeekNow = true,
+            ),
+        )
+
+        // Moderate behind (700ms) -> NudgeRate 1.05x
+        assertEquals(
+            TogetherSyncDrift.Decision.NudgeRate(1.05f),
+            TogetherSyncDrift.evaluate(
+                localPosMs = 9_300L,
+                expectedMs = 10_000L,
+                isPlaying = true,
+                baseRate = 1.0f,
+                rateCorrectionActive = false,
+                inGraceWindow = false,
+                canSeekNow = true,
+            ),
+        )
+
+        // Converged (<= 180ms) while rateCorrectionActive -> RestoreRate
+        assertEquals(
+            TogetherSyncDrift.Decision.RestoreRate(1.25f),
+            TogetherSyncDrift.evaluate(
+                localPosMs = 10_100L,
+                expectedMs = 10_000L,
+                isPlaying = true,
+                baseRate = 1.25f,
+                rateCorrectionActive = true,
+                inGraceWindow = false,
+                canSeekNow = true,
+            ),
+        )
+
+        // Large drift (> 2000ms) -> Seek when cooldown allows
+        assertEquals(
+            TogetherSyncDrift.Decision.Seek(10_000L),
+            TogetherSyncDrift.evaluate(
+                localPosMs = 7_000L,
+                expectedMs = 10_000L,
+                isPlaying = true,
+                baseRate = 1.0f,
+                rateCorrectionActive = false,
+                inGraceWindow = false,
+                canSeekNow = true,
+            ),
+        )
+
+        // Paused drift (> 1200ms) -> Seek
+        assertEquals(
+            TogetherSyncDrift.Decision.Seek(10_000L),
+            TogetherSyncDrift.evaluate(
+                localPosMs = 8_500L,
+                expectedMs = 10_000L,
+                isPlaying = false,
+                baseRate = 1.0f,
+                rateCorrectionActive = false,
+                inGraceWindow = false,
+                canSeekNow = true,
+            ),
+        )
+    }
 }

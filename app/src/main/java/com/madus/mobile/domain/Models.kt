@@ -86,5 +86,6 @@ sealed interface PlayerCommand {
         val queue: List<Track> = listOf(track),
         /** Resume from this position (ms). 0 = start from beginning. */
         val startPositionMs: Long = 0L,
+        val playWhenReady: Boolean = true,
     ) : PlayerCommand
 }

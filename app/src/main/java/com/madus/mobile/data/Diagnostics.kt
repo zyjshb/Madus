@@ -53,8 +53,10 @@ object Diagnostics {
     /** 普通埋点：低开销，出错时静默丢弃。 */
     fun log(tag: String, message: String) {
         runCatching {
-            val line = "${stamp.format(Date())} [$tag] $message\n"
-            synchronized(lock) { append(line) }
+            synchronized(lock) {
+                val line = "${stamp.format(Date())} [$tag] $message\n"
+                append(line)
+            }
         }
     }
 
@@ -69,9 +71,9 @@ object Diagnostics {
     private fun recordCrash(thread: Thread, error: Throwable) {
         val sw = StringWriter()
         PrintWriter(sw).use { error.printStackTrace(it) }
-        val line = "${stamp.format(Date())} [crash] thread=${thread.name} ${error.javaClass.name}: ${error.message}\n" +
-            sw.toString() + "\n"
         synchronized(lock) {
+            val line = "${stamp.format(Date())} [crash] thread=${thread.name} ${error.javaClass.name}: ${error.message}\n" +
+                sw.toString() + "\n"
             append(line)
             runCatching { publishToDownloads() }
         }

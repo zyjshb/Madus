@@ -25,9 +25,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -58,6 +62,7 @@ import com.madus.mobile.MadusApp
 import com.madus.mobile.data.AppearanceMode
 import com.madus.mobile.data.BilibiliApi
 import com.madus.mobile.data.LocalPlaylistStore
+import com.madus.mobile.data.TrackCacheStore
 import com.madus.mobile.domain.MusicSourceType
 import com.madus.mobile.domain.Track
 import com.madus.mobile.ui.components.CoverArt
@@ -66,15 +71,37 @@ import com.madus.mobile.ui.theme.appearanceTokens
 import com.madus.mobile.ui.theme.iosClickable
 import kotlinx.coroutines.launch
 
+private fun playableRoomTracks(list: List<Track>): List<Track> =
+    list.filter { it.bvid.isNotBlank() || !it.streamUrl.isNullOrBlank() }
+
+private suspend fun loadRoomLocalPlaylists(app: MadusApp): List<LocalPlaylistStore.LocalPlaylist> =
+    runCatching { app.localPlaylistStore.listNonEmpty() }
+        .getOrDefault(emptyList())
+        .map { pl -> pl.copy(tracks = playableRoomTracks(pl.tracks)) }
+        .filter { it.tracks.isNotEmpty() }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TogetherPickSongSheet(
     recentTracks: List<Track>,
+    recommendTracks: List<Track>,
+    cachedTracks: List<TrackCacheStore.CachedTrack>,
+    currentTrack: Track?,
+    roomQueue: List<Track>,
+    roomQueueIndex: Int,
+    roomQueueTitle: String,
+    initialVideoMode: Boolean,
     onPick: (Track) -> Unit,
-    onPlayQueue: (List<Track>, Int, String, Boolean) -> Unit = { tracks, idx, _, _ ->
-        tracks.getOrNull(idx)?.let(onPick)
-    },
-    onImportPlaylist: () -> Unit = {},
+    onPlayQueue: (List<Track>, Int, String, Boolean) -> Unit,
+    onImportPlaylist: () -> Unit,
+    onCollectTrack: (Track) -> Unit,
+    onCacheCurrent: () -> Unit,
+    onRefreshCache: () -> Unit,
+    onRemoveFromQueue: (Int) -> Unit,
+    onClearQueue: () -> Unit,
+    onSkipNext: () -> Unit,
+    onSkipPrevious: () -> Unit = {},
+    onVideoModeChange: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -83,10 +110,10 @@ fun TogetherPickSongSheet(
     val tokens = appearanceTokens()
     val app = MadusApp.instance
 
-    // 0 = 视频/音乐搜索, 1 = 导入歌单, 2 = B站收藏, 3 = 我喜欢, 4 = 最近听过
-    var tabIndex by remember { mutableIntStateOf(0) }
+    // 0 推荐 / 1 搜索 / 2 歌单 / 3 B站收藏 / 4 我喜欢 / 5 最近 / 6 缓存 / 7 队列
+    var tabIndex by remember { mutableIntStateOf(2) }
     // false = 听歌，true = 看视频（同步给房间内所有人）
-    var videoMode by remember { mutableStateOf(false) }
+    var videoMode by remember { mutableStateOf(initialVideoMode) }
     var query by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<Track>>(emptyList()) }
     var searchLoading by remember { mutableStateOf(false) }
@@ -100,8 +127,38 @@ fun TogetherPickSongSheet(
     var folderTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var folderLoading by remember { mutableStateOf(false) }
 
-    fun playableOf(list: List<Track>): List<Track> = list.filter {
-        it.bvid.isNotBlank() || !it.streamUrl.isNullOrBlank()
+    LaunchedEffect(initialVideoMode) {
+        videoMode = initialVideoMode
+    }
+
+    LaunchedEffect(Unit) {
+        likedTracks = playableRoomTracks(
+            runCatching { app.likedStore.tracks() }
+                .getOrDefault(emptyList())
+                .filter { it.source == MusicSourceType.BILIBILI },
+        )
+        localPlaylists = loadRoomLocalPlaylists(app)
+        favFolders = runCatching { app.biliApi.favFolders() }.getOrDefault(emptyList())
+    }
+
+    LaunchedEffect(tabIndex) {
+        when (tabIndex) {
+            2 -> localPlaylists = loadRoomLocalPlaylists(app)
+            3 -> if (favFolders.isEmpty()) {
+                favFolders = runCatching { app.biliApi.favFolders() }.getOrDefault(emptyList())
+            }
+            4 -> likedTracks = playableRoomTracks(
+                runCatching { app.likedStore.tracks() }
+                    .getOrDefault(emptyList())
+                    .filter { it.source == MusicSourceType.BILIBILI },
+            )
+        }
+    }
+
+    fun selectTab(index: Int) {
+        tabIndex = index
+        selectedFolder = null
+        selectedPlaylist = null
     }
 
     fun playFrom(tracks: List<Track>, index: Int, title: String) {
@@ -113,19 +170,6 @@ fun TogetherPickSongSheet(
     fun shuffleAndPlay(tracks: List<Track>, title: String) {
         if (tracks.isEmpty()) return
         playFrom(tracks.shuffled(), 0, "$title · 随机")
-    }
-
-    LaunchedEffect(Unit) {
-        likedTracks = playableOf(
-            runCatching { app.likedStore.tracks() }
-                .getOrDefault(emptyList())
-                .filter { it.source == MusicSourceType.BILIBILI },
-        )
-        localPlaylists = runCatching { app.localPlaylistStore.listNonEmpty() }
-            .getOrDefault(emptyList())
-            .map { pl -> pl.copy(tracks = playableOf(pl.tracks)) }
-            .filter { it.tracks.isNotEmpty() }
-        favFolders = runCatching { app.biliApi.favFolders() }.getOrDefault(emptyList())
     }
 
     fun runSearch(raw: String) {
@@ -147,7 +191,7 @@ fun TogetherPickSongSheet(
                 searchError = err.message ?: "搜索失败"
                 emptyList()
             }
-            searchResults = playableOf(list)
+            searchResults = playableRoomTracks(list)
             searchLoading = false
         }
     }
@@ -161,70 +205,57 @@ fun TogetherPickSongSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.84f)
+                .fillMaxHeight(0.94f)
                 .padding(horizontal = 16.dp),
         ) {
-            Text(
-                text = "一起听 · 点歌",
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "所有人都可点歌 · 支持听歌 / 看视频 · 歌单与 B 站收藏一键连播",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(12.dp))
-
-            val tabs = listOf("搜索", "歌单", "收藏", "喜欢", "最近")
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                tabs.forEachIndexed { idx, label ->
-                    val selected = tabIndex == idx
-                    val shape = RoundedCornerShape(tokens.cornerSm)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(shape)
-                            .border(
-                                width = tokens.borderWidth,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.outline.copy(
-                                        alpha = if (tokens.mode == AppearanceMode.SoftGlass) 0.25f else 0.7f,
-                                    )
-                                },
-                                shape = shape,
-                            )
-                            .background(
-                                if (selected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                } else {
-                                    MaterialTheme.colorScheme.surface
-                                },
-                            )
-                            .iosClickable {
-                                tabIndex = idx
-                                selectedFolder = null
-                                selectedPlaylist = null
-                            }
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "房间曲库",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "所有人可点歌 · 搜索 / 推荐 / 歌单 / B站收藏 / 缓存 / 队列 · 听歌或看视频",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "关闭",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+
+            val tabRows = listOf(
+                listOf("推荐", "搜索", "歌单", "B站"),
+                listOf("我喜欢", "最近", "缓存", "队列"),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                tabRows.forEachIndexed { rowIndex, rowLabels ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                        )
+                        rowLabels.forEachIndexed { colIndex, label ->
+                            val idx = rowIndex * 4 + colIndex
+                            PickerTabChip(
+                                label = label,
+                                selected = tabIndex == idx,
+                                onClick = { selectTab(idx) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
@@ -232,11 +263,26 @@ fun TogetherPickSongSheet(
             Spacer(Modifier.height(10.dp))
             PickerVideoModeSwitch(
                 videoMode = videoMode,
-                onChange = { videoMode = it },
+                onChange = { want ->
+                    if (want != videoMode) {
+                        videoMode = want
+                        onVideoModeChange(want)
+                    }
+                },
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
-            if (tabIndex == 0) {
+            PickerNowPlayingStrip(
+                currentTrack = currentTrack,
+                roomQueueCount = roomQueue.size,
+                roomQueueIndex = roomQueueIndex,
+                roomQueueTitle = roomQueueTitle,
+                onCollect = { currentTrack?.let(onCollectTrack) },
+                onCache = onCacheCurrent,
+            )
+            Spacer(Modifier.height(8.dp))
+
+            if (tabIndex == 1) {
                 val inputShape = RoundedCornerShape(tokens.cornerSm)
                 Row(
                     modifier = Modifier
@@ -267,7 +313,7 @@ fun TogetherPickSongSheet(
                         decorationBox = { inner ->
                             if (query.isEmpty()) {
                                 Text(
-                                    if (videoMode) "搜 MV / 视频 / 歌名 / BV号，点下去全房间一起看…" else "搜歌名 / UP主 / BV 号，点下去全房间一起听…",
+                                    if (videoMode) "搜 MV / 视频 / 歌名 / BV 号，点下去全房间一起看…" else "搜歌名 / UP主 / BV 号，点下去全房间一起听…",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -296,6 +342,24 @@ fun TogetherPickSongSheet(
 
             when (tabIndex) {
                 0 -> {
+                    val rec = remember(recommendTracks) { playableRoomTracks(recommendTracks) }
+                    if (rec.isEmpty()) {
+                        EmptyHint("推荐页暂时没有可点播内容，去搜索或歌单里找找")
+                    } else {
+                        Column(Modifier.fillMaxSize()) {
+                            PickerActionRow(
+                                count = rec.size,
+                                onPlayAll = { playFrom(rec, 0, "推荐") },
+                                onShuffle = { shuffleAndPlay(rec, "推荐") },
+                            )
+                            PickerTrackList(rec, videoMode) { idx ->
+                                playFrom(rec, idx, "推荐")
+                            }
+                        }
+                    }
+                }
+
+                1 -> {
                     when {
                         searchLoading -> Box(
                             Modifier.fillMaxSize(),
@@ -333,13 +397,25 @@ fun TogetherPickSongSheet(
                     }
                 }
 
-                1 -> {
+                2 -> {
                     val current = selectedPlaylist
                     if (current == null) {
                         Column(Modifier.fillMaxSize()) {
-                            PickerImportShortcut {
-                                onDismiss()
-                                onImportPlaylist()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PickerImportShortcut(
+                                    onClick = {
+                                        onDismiss()
+                                        onImportPlaylist()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PickerTinyButton(label = "刷新") {
+                                    scope.launch { localPlaylists = loadRoomLocalPlaylists(app) }
+                                }
                             }
                             Spacer(Modifier.height(8.dp))
                             if (localPlaylists.isEmpty()) {
@@ -353,7 +429,7 @@ fun TogetherPickSongSheet(
                                     modifier = Modifier.fillMaxSize(),
                                     contentPadding = PaddingValues(bottom = 24.dp),
                                 ) {
-                                    items(localPlaylists, key = { it.id }) { pl ->
+                                    items(localPlaylists.distinctBy { it.id }, key = { it.id }) { pl ->
                                         val plTracks = pl.tracks
                                         Row(
                                             modifier = Modifier
@@ -417,6 +493,7 @@ fun TogetherPickSongSheet(
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                             PickerActionRow(
@@ -435,7 +512,7 @@ fun TogetherPickSongSheet(
                     }
                 }
 
-                2 -> {
+                3 -> {
                     val curFolder = selectedFolder
                     if (curFolder == null) {
                         if (favFolders.isEmpty()) {
@@ -445,7 +522,7 @@ fun TogetherPickSongSheet(
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(bottom = 24.dp),
                             ) {
-                                items(favFolders, key = { it.id }) { folder ->
+                                items(favFolders.distinctBy { it.id }, key = { it.id }) { folder ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -454,7 +531,7 @@ fun TogetherPickSongSheet(
                                                 folderLoading = true
                                                 folderTracks = emptyList()
                                                 scope.launch {
-                                                    folderTracks = playableOf(
+                                                    folderTracks = playableRoomTracks(
                                                         runCatching {
                                                             app.biliApi.favTracks(folder.id, maxPages = 20)
                                                         }.getOrDefault(emptyList()),
@@ -506,6 +583,7 @@ fun TogetherPickSongSheet(
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                             if (folderLoading) {
@@ -536,7 +614,7 @@ fun TogetherPickSongSheet(
                     }
                 }
 
-                3 -> {
+                4 -> {
                     if (likedTracks.isEmpty()) {
                         EmptyHint("「我喜欢」里暂无 B 站曲目")
                     } else {
@@ -553,29 +631,287 @@ fun TogetherPickSongSheet(
                     }
                 }
 
-                4 -> {
-                    val biliRecent = remember(recentTracks) {
-                        playableOf(
-                            recentTracks.filter { it.source == MusicSourceType.BILIBILI },
-                        )
-                    }
-                    if (biliRecent.isEmpty()) {
-                        EmptyHint("最近播放暂无 B 站曲目")
+                5 -> {
+                    val recent = remember(recentTracks) { playableRoomTracks(recentTracks) }
+                    if (recent.isEmpty()) {
+                        EmptyHint("最近播放暂无可点播曲目")
                     } else {
                         Column(Modifier.fillMaxSize()) {
                             PickerActionRow(
-                                count = biliRecent.size,
-                                onPlayAll = { playFrom(biliRecent, 0, "最近听过") },
-                                onShuffle = { shuffleAndPlay(biliRecent, "最近听过") },
+                                count = recent.size,
+                                onPlayAll = { playFrom(recent, 0, "最近听过") },
+                                onShuffle = { shuffleAndPlay(recent, "最近听过") },
                             )
-                            PickerTrackList(biliRecent, videoMode) { idx ->
-                                playFrom(biliRecent, idx, "最近听过")
+                            PickerTrackList(recent, videoMode) { idx ->
+                                playFrom(recent, idx, "最近听过")
+                            }
+                        }
+                    }
+                }
+
+                6 -> {
+                    val cached = remember(cachedTracks) {
+                        playableRoomTracks(cachedTracks.map { it.track })
+                    }
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "离线缓存的曲目同样可点播 / 连播",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            PickerTinyButton(label = "刷新缓存") { onRefreshCache() }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        if (cached.isEmpty()) {
+                            EmptyHint("暂无离线缓存 · 在房间播放时点上方「缓存」即可保存")
+                        } else {
+                            PickerActionRow(
+                                count = cached.size,
+                                onPlayAll = { playFrom(cached, 0, "离线缓存") },
+                                onShuffle = { shuffleAndPlay(cached, "离线缓存") },
+                            )
+                            PickerTrackList(cached, videoMode) { idx ->
+                                playFrom(cached, idx, "离线缓存")
+                            }
+                        }
+                    }
+                }
+
+                7 -> {
+                    if (roomQueue.isEmpty()) {
+                        EmptyHint("队列为空，从任意歌单点「播放全部」即可连播")
+                    } else {
+                        Column(Modifier.fillMaxSize()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = roomQueueTitle.ifBlank { "房间队列" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "第 ${roomQueueIndex + 1} / ${roomQueue.size} 首 · 所有人都能切歌",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PickerTinyButton(
+                                    label = "上一首",
+                                    enabled = roomQueueIndex > 0,
+                                    icon = Icons.Default.SkipPrevious,
+                                ) { onSkipPrevious() }
+                                PickerTinyButton(
+                                    label = "下一首",
+                                    enabled = roomQueueIndex in 0 until roomQueue.lastIndex,
+                                    icon = Icons.Default.SkipNext,
+                                ) { onSkipNext() }
+                                Spacer(Modifier.weight(1f))
+                                PickerTinyButton(label = "清空队列") { onClearQueue() }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(bottom = 24.dp),
+                            ) {
+                                items(roomQueue.size, key = { idx -> "${roomQueue[idx].id}#q$idx" }) { idx ->
+                                    val t = roomQueue[idx]
+                                    val isCurrent = idx == roomQueueIndex
+                                    TrackRow(
+                                        track = t,
+                                        onClick = {
+                                            playFrom(roomQueue, idx, roomQueueTitle.ifBlank { "房间队列" })
+                                        },
+                                        trailing = {
+                                            if (isCurrent) {
+                                                Text(
+                                                    "播放中",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                                )
+                                            } else {
+                                                Text(
+                                                    "移除",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier
+                                                        .iosClickable { onRemoveFromQueue(idx) }
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PickerTabChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = appearanceTokens()
+    val shape = RoundedCornerShape(tokens.cornerSm)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .border(
+                width = tokens.borderWidth,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.outline.copy(
+                        alpha = if (tokens.mode == AppearanceMode.SoftGlass) 0.25f else 0.7f,
+                    )
+                },
+                shape = shape,
+            )
+            .background(
+                if (selected) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+            )
+            .iosClickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PickerNowPlayingStrip(
+    currentTrack: Track?,
+    roomQueueCount: Int,
+    roomQueueIndex: Int,
+    roomQueueTitle: String,
+    onCollect: () -> Unit,
+    onCache: () -> Unit,
+) {
+    if (currentTrack == null && roomQueueCount == 0) return
+    val tokens = appearanceTokens()
+    val shape = RoundedCornerShape(tokens.cornerSm)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .border(
+                width = tokens.borderWidth,
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+                shape = shape,
+            )
+            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.06f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (currentTrack != null) {
+            CoverArt(coverUrl = currentTrack.coverUrl, size = 40.dp)
+            Spacer(Modifier.width(10.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = currentTrack?.title ?: "等待点播",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = buildString {
+                    if (roomQueueCount > 0) {
+                        append("队列 ${roomQueueIndex + 1}/$roomQueueCount")
+                        if (roomQueueTitle.isNotBlank()) append(" · $roomQueueTitle")
+                    } else if (currentTrack != null) {
+                        append(currentTrack.artist.ifBlank { "Bilibili" })
+                    }
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (currentTrack != null) {
+            PickerTinyButton(label = "收藏", onClick = onCollect)
+            Spacer(Modifier.width(4.dp))
+            PickerTinyButton(label = "缓存", onClick = onCache)
+        }
+    }
+}
+
+@Composable
+private fun PickerTinyButton(
+    label: String,
+    enabled: Boolean = true,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = if (enabled) 0.5f else 0.2f),
+                shape = shape,
+            )
+            .iosClickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.4f),
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(3.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.4f),
+            maxLines = 1,
+        )
     }
 }
 
@@ -590,7 +926,7 @@ private fun PickerVideoModeSwitch(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            "播放方式",
+            "房间播放方式",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -651,11 +987,13 @@ private fun PickerModeChip(
 }
 
 @Composable
-private fun PickerImportShortcut(onClick: () -> Unit) {
+private fun PickerImportShortcut(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val shape = RoundedCornerShape(10.dp)
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .clip(shape)
             .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), shape)
             .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
@@ -664,7 +1002,7 @@ private fun PickerImportShortcut(onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            "＋ 从网易云 / QQ / B站歌单链接快速导入",
+            "＋ 导入网易云 / QQ / B站歌单",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.primary,
             fontWeight = FontWeight.Medium,

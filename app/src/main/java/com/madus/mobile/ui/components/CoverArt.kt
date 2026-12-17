@@ -60,6 +60,12 @@ object MadusImageLoader {
             .build()
         return ImageLoader.Builder(context)
             .okHttpClient(client)
+            .memoryCache {
+                coil.memory.MemoryCache.Builder(context)
+                    .maxSizePercent(0.15)
+                    .build()
+            }
+            .allowRgb565(true)
             .crossfade(true)
             .build()
     }

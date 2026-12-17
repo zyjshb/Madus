@@ -12,9 +12,9 @@ android {
         applicationId = "com.madus.mobile"
         minSdk = 26
         targetSdk = 35
-        // 1.22.6：房间全员可点歌；新增听歌/看视频模式切换并同步视频模式
-        versionCode = 329
-        versionName = "1.22.6"
+        // 1.22.8：修复黑屏闪退，对齐 SyncCinema 协议升级一起听同步与弹幕体验
+        versionCode = 331
+        versionName = "1.22.8"
         vectorDrawables.useSupportLibrary = true
     }
 

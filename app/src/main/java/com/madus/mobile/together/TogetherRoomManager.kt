@@ -2,6 +2,8 @@ package com.madus.mobile.together
 
 import android.content.Context
 import android.util.Log
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import com.madus.mobile.data.BilibiliApi
 import com.madus.mobile.domain.PlayerCommand
 import com.madus.mobile.domain.Track
@@ -18,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.math.abs
 
 class TogetherRoomManager(
     context: Context,
@@ -36,31 +39,41 @@ class TogetherRoomManager(
     private var voiceEngine: TogetherVoiceEngine? = null
     private var syncLoopJob: Job? = null
     private var resolveMediaJob: Job? = null
-    private var rateRestoreJob: Job? = null
+    private var bufferTimeoutJob: Job? = null
+    private var duckRestoreJob: Job? = null
     private var pendingInitialTrack: Track? = null
     private var lastLoadedMediaKey: String = ""
+    private var pendingSelfPlayForUrl: String? = null
     private var applyingRemoteSync: Boolean = false
     private var localBufferingReported: Boolean = false
+    private var rateCorrectionActive: Boolean = false
+    private var isDucked: Boolean = false
+    private var mediaErrorRetriedForKey: Boolean = false
+    private var syncGraceUntilMs: Long = 0L
+    private var lastCorrectiveSeekAtMs: Long = 0L
     private var mediaLoadGeneration: Int = 0
     private val metaCache = HashMap<String, Track>()
+    private val resolvedTrackCache = LinkedHashMap<String, Pair<Long, Track>>()
 
     private val wsListener: TogetherWsClient.Listener = object : TogetherWsClient.Listener {
         override fun onConnecting(reconnecting: Boolean) {
-            _ui.update {
-                it.copy(
-                    connectionState = if (reconnecting) {
-                        TogetherConnectionState.RECONNECTING
-                    } else {
-                        TogetherConnectionState.CONNECTING
-                    },
-                    isJoining = !reconnecting,
-                    errorBanner = null,
-                )
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update {
+                    it.copy(
+                        connectionState = if (reconnecting) {
+                            TogetherConnectionState.RECONNECTING
+                        } else {
+                            TogetherConnectionState.CONNECTING
+                        },
+                        isJoining = !reconnecting,
+                        errorBanner = null,
+                    )
+                }
             }
         }
 
         override fun onRoomState(state: TogetherWsClient.RoomStateMessage) {
-            scope.launch {
+            scope.launch(Dispatchers.Main.immediate) {
                 val turnPromise = wsClient.fetchIceServers(_ui.value.serverUrl)
                 val isFirstJoin = !_ui.value.isJoined
                 val selfIsHost = state.selfUserId.isNotBlank() && state.selfUserId == state.hostId
@@ -108,90 +121,117 @@ class TogetherRoomManager(
         }
 
         override fun onMemberJoined(member: TogetherMember) {
-            _ui.update { cur ->
-                val list = cur.members.filterNot { it.userId == member.userId } + member
-                cur.copy(members = list)
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    val list = cur.members.filterNot { it.userId == member.userId } + member
+                    cur.copy(members = list)
+                }
+                appendSystemMessage("${member.nickname} 加入了房间")
+                voiceEngine?.syncMembers(_ui.value.members, _ui.value.selfUserId)
             }
-            appendSystemMessage("${member.nickname} 加入了房间")
-            voiceEngine?.syncMembers(_ui.value.members, _ui.value.selfUserId)
         }
 
         override fun onMemberLeft(userId: String, nickname: String, newHostId: String?) {
-            _ui.update { cur ->
-                val updated = cur.members
-                    .filterNot { it.userId == userId }
-                    .map { m -> if (newHostId != null) m.copy(isHost = m.userId == newHostId) else m }
-                cur.copy(
-                    members = updated,
-                    hostId = newHostId ?: cur.hostId,
-                )
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    val updated = cur.members
+                        .filterNot { it.userId == userId }
+                        .map { m -> if (newHostId != null) m.copy(isHost = m.userId == newHostId) else m }
+                    cur.copy(
+                        members = updated,
+                        hostId = newHostId ?: cur.hostId,
+                    )
+                }
+                if (nickname.isNotBlank()) {
+                    appendSystemMessage("$nickname 离开了房间")
+                }
+                if (newHostId != null && newHostId == _ui.value.selfUserId) {
+                    ensureEveryoneCanControl()
+                }
+                updateVoiceDucking(_ui.value.members, _ui.value.selfUserId)
+                voiceEngine?.syncMembers(_ui.value.members, _ui.value.selfUserId)
             }
-            if (nickname.isNotBlank()) {
-                appendSystemMessage("$nickname 离开了房间")
-            }
-            if (newHostId != null && newHostId == _ui.value.selfUserId) {
-                ensureEveryoneCanControl()
-            }
-            voiceEngine?.syncMembers(_ui.value.members, _ui.value.selfUserId)
         }
 
         override fun onHostChanged(hostId: String, nickname: String) {
-            _ui.update { cur ->
-                cur.copy(
-                    hostId = hostId,
-                    members = cur.members.map { it.copy(isHost = it.userId == hostId) },
-                )
-            }
-            if (nickname.isNotBlank()) {
-                appendSystemMessage("$nickname 成为新房主")
-            }
-            if (hostId == _ui.value.selfUserId) {
-                ensureEveryoneCanControl()
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    cur.copy(
+                        hostId = hostId,
+                        members = cur.members.map { it.copy(isHost = it.userId == hostId) },
+                    )
+                }
+                if (nickname.isNotBlank()) {
+                    appendSystemMessage("$nickname 成为新房主")
+                }
+                if (hostId == _ui.value.selfUserId) {
+                    ensureEveryoneCanControl()
+                }
             }
         }
 
         override fun onSyncAction(action: TogetherWsClient.SyncActionMessage) {
-            val curPb = _ui.value.playback
-            val nextPb = if (action.action == "change_media" && action.mediaInfo != null) {
-                action.mediaInfo
-            } else {
-                curPb.copy(
-                    isPlaying = action.isPlaying,
-                    anchorTimeSec = action.currentTimeSec,
-                    anchorServerTimeMs = action.serverTimeMs,
-                    playbackRate = action.playbackRate,
-                )
-            }
-            val isSelfChange = action.action == "change_media" &&
-                action.byUserId == _ui.value.selfUserId
-            val isMediaChange = action.action == "change_media" && action.mediaInfo != null
-            val videoWanted = TogetherMediaCodec.isVideoRequested(nextPb.videoUrl)
-            _ui.update { cur ->
-                val base = if (isMediaChange && !isSelfChange) {
-                    // 其他人点播/切歌后，清掉本地旧队列，避免房主在曲终时误播自己上一份队列
-                    cur.copy(
-                        roomQueue = emptyList(),
-                        roomQueueIndex = -1,
-                        roomQueueTitle = "",
-                    )
-                } else {
-                    cur
-                }
-                base.copy(
-                    playback = nextPb,
-                    // 点歌时若选择了视频模式，通过媒体 URL 的 video=1 标记同步给全房间
-                    videoExpanded = if (isMediaChange) videoWanted else base.videoExpanded,
-                )
-            }
+            scope.launch(Dispatchers.Main.immediate) {
+                val cur = _ui.value
+                val fromSelf = (action.senderId.isNotBlank() && action.senderId == cur.selfUserId) ||
+                    (action.byUserId.isNotBlank() && action.byUserId == cur.selfUserId)
+                val curPb = cur.playback
 
-            if (action.action == "change_media") {
-                val label = nextPb.title ?: nextPb.bvid.ifBlank { "新曲目" }
-                if (action.byNickname.isNotBlank()) {
-                    appendSystemMessage("${action.byNickname} 点播了《$label》")
+                if (action.action == "change_media" && action.mediaInfo != null) {
+                    val incomingMedia = action.mediaInfo
+                    val keepPlayingForSelf = fromSelf && pendingSelfPlayForUrl == incomingMedia.videoUrl
+                    val nextPb = incomingMedia.copy(
+                        isPlaying = if (keepPlayingForSelf) true else incomingMedia.isPlaying,
+                    )
+                    val videoWanted = TogetherMediaCodec.isVideoRequested(nextPb.videoUrl)
+                    _ui.update { stateNow ->
+                        val base = if (!fromSelf) {
+                            stateNow.copy(
+                                roomQueue = emptyList(),
+                                roomQueueIndex = -1,
+                                roomQueueTitle = "",
+                            )
+                        } else {
+                            stateNow
+                        }
+                        base.copy(
+                            playback = nextPb,
+                            videoExpanded = if (!fromSelf) videoWanted else base.videoExpanded,
+                        )
+                    }
+                    if (!fromSelf) {
+                        val label = nextPb.title ?: nextPb.bvid.ifBlank { "新曲目" }
+                        if (action.byNickname.isNotBlank()) {
+                            appendSystemMessage("${action.byNickname} 点播了《$label》")
+                        }
+                        syncGraceUntilMs = System.currentTimeMillis() + 1_200L
+                        handlePlaybackChanged(nextPb, forceReload = true)
+                    }
+                    return@launch
                 }
-                handlePlaybackChanged(nextPb, forceReload = true)
-            } else {
-                applyAnchorImmediate(nextPb)
+
+                if (action.action == "play" && fromSelf) {
+                    pendingSelfPlayForUrl = null
+                }
+
+                val nextIsPlaying = when (action.action) {
+                    "play" -> true
+                    "pause" -> false
+                    else -> curPb.isPlaying
+                }
+                val nextTimeSec = if (action.action == "rate") curPb.anchorTimeSec else action.currentTimeSec
+                val nextPb = curPb.copy(
+                    isPlaying = nextIsPlaying,
+                    anchorTimeSec = nextTimeSec,
+                    anchorServerTimeMs = action.serverTimeMs,
+                    playbackRate = action.playbackRate.coerceIn(0.25f, 4.0f),
+                )
+                _ui.update { it.copy(playback = nextPb) }
+
+                if (!fromSelf && !cur.localIsLoading) {
+                    syncGraceUntilMs = System.currentTimeMillis() + 700L
+                    applyAnchorImmediate(nextPb)
+                }
             }
         }
 
@@ -200,146 +240,213 @@ class TogetherRoomManager(
             members: List<TogetherMember>,
             serverTimeMs: Long,
         ) {
-            val cur = _ui.value
-            // 若本地还没切过媒体或媒体变了，按房态补加载
-            val urlChanged = !playback.videoUrl.isNullOrBlank() && playback.videoUrl != cur.playback.videoUrl
-            val mergedPlayback = playback.copy(
-                track = playback.track ?: cur.playback.track?.takeIf {
-                    playback.bvid.isNotBlank() && it.bvid == playback.bvid && it.cid == playback.cid
-                },
-            )
-            // 心跳保留已有成员的 isAway 状态（若服务端心跳未携带最新字段）
-            val prevAway = cur.members.associate { it.userId to it.isAway }
-            val mergedMembers = members.map { m ->
-                m.copy(isAway = m.isAway || (prevAway[m.userId] == true))
-            }
-            val videoWanted = TogetherMediaCodec.isVideoRequested(mergedPlayback.videoUrl)
-            _ui.update {
-                it.copy(
-                    playback = mergedPlayback,
-                    members = mergedMembers,
-                    connectionState = TogetherConnectionState.CONNECTED,
-                    videoExpanded = if (urlChanged) videoWanted else it.videoExpanded,
-                )
-            }
-            if (urlChanged) {
-                handlePlaybackChanged(mergedPlayback, forceReload = true)
+            scope.launch(Dispatchers.Main.immediate) {
+                val cur = _ui.value
+                // 若本地还没切过媒体或媒体变了，按房态补加载
+                val urlChanged = !playback.videoUrl.isNullOrBlank() && playback.videoUrl != cur.playback.videoUrl
+                val mergedPlayback = mergeTransportPlayback(playback, cur.playback, serverTimeMs)
+                val mergedMembers = mergeHeartbeatMembers(cur.members, members, cur.hostId)
+                val videoWanted = TogetherMediaCodec.isVideoRequested(mergedPlayback.videoUrl)
+                _ui.update {
+                    it.copy(
+                        playback = mergedPlayback,
+                        members = mergedMembers,
+                        connectionState = TogetherConnectionState.CONNECTED,
+                        videoExpanded = if (urlChanged) videoWanted else it.videoExpanded,
+                    )
+                }
+                updateVoiceDucking(mergedMembers, cur.selfUserId)
+                if (urlChanged) {
+                    handlePlaybackChanged(mergedPlayback, forceReload = true)
+                } else {
+                    evaluateAndApplyDrift(_ui.value)
+                }
             }
         }
 
         override fun onBufferWait(bufferingMembers: List<String>, playback: TogetherPlaybackInfo?) {
-            _ui.update { cur ->
-                cur.copy(
-                    bufferingMembers = bufferingMembers,
-                    playback = playback ?: cur.playback.copy(isPlaying = false),
-                )
-            }
-            if (playerEngine.isPlayerPlaying()) {
-                withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Pause) }
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    cur.copy(
+                        bufferingMembers = bufferingMembers,
+                        playback = if (playback != null) {
+                            mergeTransportPlayback(
+                                playback,
+                                cur.playback,
+                                System.currentTimeMillis() + cur.serverClockOffsetMs,
+                            ).copy(isPlaying = false)
+                        } else {
+                            cur.playback.copy(isPlaying = false)
+                        },
+                    )
+                }
+                if (playerEngine.isPlayerPlaying()) {
+                    withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Pause) }
+                }
             }
         }
 
         override fun onBufferResumed(playback: TogetherPlaybackInfo?) {
-            val pb = playback ?: _ui.value.playback
-            _ui.update { cur ->
-                cur.copy(
-                    bufferingMembers = emptyList(),
-                    playback = pb,
+            scope.launch(Dispatchers.Main.immediate) {
+                val cur = _ui.value
+                val pb = if (playback != null) {
+                    mergeTransportPlayback(playback, cur.playback, System.currentTimeMillis() + cur.serverClockOffsetMs)
+                } else {
+                    cur.playback
+                }
+                _ui.update { stateNow ->
+                    stateNow.copy(
+                        bufferingMembers = emptyList(),
+                        playback = pb,
+                    )
+                }
+                syncGraceUntilMs = System.currentTimeMillis() + 900L
+                applyAnchorImmediate(pb)
+            }
+        }
+
+        /**
+         * 服务端心跳/缓冲事件只携带时间锚点，不携带媒体信息。
+         * 用时间字段覆盖本地，但保留当前视频地址、标题与已解析的 Track；
+         * 否则视频房在看视频时会被心跳清空 videoUrl，导致视频画面/“看视频”入口消失。
+         */
+        private fun mergeTransportPlayback(
+            incoming: TogetherPlaybackInfo,
+            current: TogetherPlaybackInfo,
+            serverNowMs: Long,
+        ): TogetherPlaybackInfo {
+            val incomingHasMedia = !incoming.videoUrl.isNullOrBlank()
+            if (incomingHasMedia) {
+                val sameMedia = incoming.videoUrl == current.videoUrl
+                return incoming.copy(
+                    headers = if (incoming.headers.isNotEmpty()) incoming.headers else if (sameMedia) current.headers else emptyMap(),
+                    title = incoming.title?.takeIf { it.isNotBlank() } ?: current.title.takeIf { sameMedia },
+                    durationSec = incoming.durationSec ?: current.durationSec.takeIf { sameMedia },
+                    bvid = incoming.bvid.ifBlank { if (sameMedia) current.bvid else "" },
+                    cid = incoming.cid.ifBlank { if (sameMedia) current.cid else "" },
+                    track = incoming.track ?: current.track?.takeIf { sameMedia && incoming.track == null },
                 )
             }
-            applyAnchorImmediate(pb)
+            return current.copy(
+                isPlaying = incoming.isPlaying,
+                anchorTimeSec = incoming.anchorTimeSec,
+                anchorServerTimeMs = if (incoming.anchorServerTimeMs > 0L) incoming.anchorServerTimeMs else serverNowMs,
+                playbackRate = if (incoming.playbackRate > 0f) incoming.playbackRate else current.playbackRate,
+                durationSec = incoming.durationSec ?: current.durationSec,
+            )
         }
 
         override fun onChatMessage(msg: TogetherChatMessage) {
-            _ui.update { cur ->
-                if (cur.chatMessages.any { it.id == msg.id }) return@update cur
-                val updated = (cur.chatMessages + msg).takeLast(120)
-                cur.copy(chatMessages = updated)
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    if (cur.chatMessages.any { it.id == msg.id }) return@update cur
+                    val updated = (cur.chatMessages + msg).takeLast(120)
+                    cur.copy(chatMessages = updated)
+                }
             }
         }
 
         override fun onVoiceState(userId: String, isMuted: Boolean, isSpeaking: Boolean, isAway: Boolean) {
-            _ui.update { cur ->
-                cur.copy(
-                    members = cur.members.map { m ->
-                        if (m.userId == userId) {
-                            m.copy(isMuted = isMuted, isSpeaking = isSpeaking, isAway = isAway)
-                        } else {
-                            m
-                        }
-                    },
-                )
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    cur.copy(
+                        members = cur.members.map { m ->
+                            if (m.userId == userId) {
+                                m.copy(isMuted = isMuted, isSpeaking = isSpeaking, isAway = isAway)
+                            } else {
+                                m
+                            }
+                        },
+                    )
+                }
+                updateVoiceDucking(_ui.value.members, _ui.value.selfUserId)
             }
         }
 
         override fun onControlModeChanged(mode: TogetherControlMode, byNickname: String) {
-            val cur = _ui.value
-            if (cur.isHost && mode == TogetherControlMode.HOST_ONLY) {
-                // 房间统一保持全员可点歌
-                if (cur.controlMode != TogetherControlMode.EVERYONE) {
-                    _ui.update { it.copy(controlMode = TogetherControlMode.EVERYONE) }
+            scope.launch(Dispatchers.Main.immediate) {
+                val cur = _ui.value
+                if (cur.isHost && mode == TogetherControlMode.HOST_ONLY) {
+                    // 房间统一保持全员可点歌
+                    if (cur.controlMode != TogetherControlMode.EVERYONE) {
+                        _ui.update { it.copy(controlMode = TogetherControlMode.EVERYONE) }
+                    }
+                    wsClient.sendControlMode(TogetherControlMode.EVERYONE)
+                    return@launch
                 }
-                wsClient.sendControlMode(TogetherControlMode.EVERYONE)
-                return
-            }
-            if (cur.controlMode != mode) {
-                _ui.update { it.copy(controlMode = mode) }
-                appendSystemMessage(
-                    if (byNickname.isNotBlank()) "$byNickname 切换为「${mode.label}」" else "房间模式：${mode.label}",
-                )
+                if (cur.controlMode != mode) {
+                    _ui.update { it.copy(controlMode = mode) }
+                    appendSystemMessage(
+                        if (byNickname.isNotBlank()) "$byNickname 切换为「${mode.label}」" else "房间模式：${mode.label}",
+                    )
+                }
             }
         }
 
         override fun onRtcOffer(fromUserId: String, sdpType: String, sdp: String) {
-            voiceEngine?.handleOffer(fromUserId, sdpType, sdp)
+            scope.launch(Dispatchers.Main.immediate) {
+                voiceEngine?.handleOffer(fromUserId, sdpType, sdp)
+            }
         }
 
         override fun onRtcAnswer(fromUserId: String, sdpType: String, sdp: String) {
-            voiceEngine?.handleAnswer(fromUserId, sdpType, sdp)
+            scope.launch(Dispatchers.Main.immediate) {
+                voiceEngine?.handleAnswer(fromUserId, sdpType, sdp)
+            }
         }
 
         override fun onRtcIce(fromUserId: String, candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
-            voiceEngine?.handleIce(fromUserId, candidate, sdpMid, sdpMLineIndex)
+            scope.launch(Dispatchers.Main.immediate) {
+                voiceEngine?.handleIce(fromUserId, candidate, sdpMid, sdpMLineIndex)
+            }
         }
 
         override fun onPong(rttMs: Int, clockOffsetMs: Long) {
-            _ui.update { it.copy(rttMs = rttMs, serverClockOffsetMs = clockOffsetMs) }
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { it.copy(rttMs = rttMs, serverClockOffsetMs = clockOffsetMs) }
+            }
         }
 
         override fun onRoomClosed(reason: String) {
-            cleanupLocalRoomResources()
-            _ui.update { cur ->
-                cur.copy(
-                    isJoined = false,
-                    isJoining = false,
-                    connectionState = TogetherConnectionState.DISCONNECTED,
-                    roomClosedReason = reason,
-                    members = emptyList(),
-                    bufferingMembers = emptyList(),
-                )
+            scope.launch(Dispatchers.Main.immediate) {
+                cleanupLocalRoomResources()
+                _ui.update { cur ->
+                    cur.copy(
+                        isJoined = false,
+                        isJoining = false,
+                        connectionState = TogetherConnectionState.DISCONNECTED,
+                        roomClosedReason = reason,
+                        members = emptyList(),
+                        bufferingMembers = emptyList(),
+                    )
+                }
             }
         }
 
         override fun onServerError(code: String, message: String) {
-            _ui.update { cur ->
-                cur.copy(
-                    isJoining = if (code == "WRONG_PASSWORD" || code == "ROOM_FULL") false else cur.isJoining,
-                    errorBanner = message,
-                )
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    cur.copy(
+                        isJoining = if (code == "WRONG_PASSWORD" || code == "ROOM_FULL") false else cur.isJoining,
+                        errorBanner = message,
+                    )
+                }
             }
         }
 
         override fun onDisconnected(willReconnect: Boolean, reason: String) {
-            _ui.update { cur ->
-                cur.copy(
-                    connectionState = if (willReconnect) {
-                        TogetherConnectionState.RECONNECTING
-                    } else {
-                        TogetherConnectionState.DISCONNECTED
-                    },
-                    isJoining = false,
-                    errorBanner = if (!willReconnect && cur.isJoined) reason else cur.errorBanner,
-                )
+            scope.launch(Dispatchers.Main.immediate) {
+                _ui.update { cur ->
+                    cur.copy(
+                        connectionState = if (willReconnect) {
+                            TogetherConnectionState.RECONNECTING
+                        } else {
+                            TogetherConnectionState.DISCONNECTED
+                        },
+                        isJoining = false,
+                        errorBanner = if (!willReconnect && cur.isJoined) reason else cur.errorBanner,
+                    )
+                }
             }
         }
     }
@@ -347,6 +454,11 @@ class TogetherRoomManager(
     private val wsClient: TogetherWsClient = TogetherWsClient(scope, wsListener)
 
     init {
+        playerEngine.onRoomPlayerError = { err ->
+            scope.launch(Dispatchers.Main.immediate) {
+                onLocalPlaybackError(err)
+            }
+        }
         scope.launch {
             prefs.flow.collect { s ->
                 _ui.update { cur ->
@@ -445,11 +557,19 @@ class TogetherRoomManager(
         syncLoopJob = null
         resolveMediaJob?.cancel()
         resolveMediaJob = null
-        rateRestoreJob?.cancel()
-        rateRestoreJob = null
+        bufferTimeoutJob?.cancel()
+        bufferTimeoutJob = null
+        duckRestoreJob?.cancel()
+        duckRestoreJob = null
         pendingInitialTrack = null
         lastLoadedMediaKey = ""
+        pendingSelfPlayForUrl = null
         localBufferingReported = false
+        rateCorrectionActive = false
+        isDucked = false
+        mediaErrorRetriedForKey = false
+        syncGraceUntilMs = 0L
+        lastCorrectiveSeekAtMs = 0L
 
         runCatching { voiceEngine?.release() }
         voiceEngine = null
@@ -608,7 +728,7 @@ class TogetherRoomManager(
     fun setMediaVolume(volume: Float) {
         val v = volume.coerceIn(0f, 1f)
         _ui.update { it.copy(mediaVolume = v) }
-        playerEngine.setVolume(v)
+        applyEffectiveMediaVolume()
         scope.launch { prefs.setVolumes(v, _ui.value.voiceGain) }
     }
 
@@ -620,13 +740,44 @@ class TogetherRoomManager(
     }
 
     fun toggleVideoExpanded() {
-        val next = !_ui.value.videoExpanded
-        _ui.update { it.copy(videoExpanded = next) }
-        val pb = _ui.value.playback
-        if (!pb.videoUrl.isNullOrBlank()) {
-            // 仅切换本地画/音流模式并对齐到房间当前时间戳
-            handlePlaybackChanged(pb, forceReload = true)
+        setVideoExpanded(!_ui.value.videoExpanded)
+    }
+
+    /** 听歌/看视频切换：更新本地并广播给房间，所有人同步切换当前曲目的音/视频流。 */
+    fun setVideoExpanded(expanded: Boolean) {
+        val cur = _ui.value
+        if (cur.videoExpanded == expanded) return
+        val pb = cur.playback
+        if (!cur.isJoined || pb.videoUrl.isNullOrBlank()) {
+            _ui.update { it.copy(videoExpanded = expanded) }
+            return
         }
+        val track = pb.track ?: TogetherMediaCodec.decodeTrack(pb)
+        if (track == null) {
+            _ui.update { it.copy(videoExpanded = expanded) }
+            return
+        }
+        val keepPosSec = (playerEngine.currentPositionMs() / 1000.0).coerceAtLeast(0.0)
+        val media = TogetherMediaCodec.encodeTrack(track, videoMode = expanded)
+        val newPb = pb.copy(
+            videoUrl = media.videoUrl,
+            headers = media.headers,
+            title = media.title ?: pb.title,
+            durationSec = media.durationSec ?: pb.durationSec,
+            source = media.source ?: pb.source,
+            track = track,
+        )
+        pendingSelfPlayForUrl = if (pb.isPlaying) media.videoUrl else null
+        syncGraceUntilMs = System.currentTimeMillis() + 2_000L
+        mediaErrorRetriedForKey = false
+        _ui.update { it.copy(videoExpanded = expanded, playback = newPb) }
+        wsClient.sendSyncAction("change_media", mediaPayload = media)
+        if (pb.isPlaying) {
+            wsClient.sendSyncAction("play", currentTimeSec = keepPosSec)
+        } else {
+            wsClient.sendSyncAction("seek", currentTimeSec = keepPosSec)
+        }
+        handlePlaybackChanged(newPb, forceReload = true, enrichedSeed = track)
     }
 
     fun toggleControlMode() {
@@ -692,6 +843,53 @@ class TogetherRoomManager(
         )
     }
 
+    fun skipToPrevious() {
+        val cur = _ui.value
+        if (!cur.isJoined) return
+        if (cur.roomQueue.isEmpty() || !cur.hasPreviousInQueue) return
+        val prevIndex = cur.roomQueueIndex - 1
+        val prev = cur.roomQueue.getOrNull(prevIndex) ?: return
+        startTrack(
+            track = prev,
+            queue = cur.roomQueue,
+            queueIndex = prevIndex,
+            queueTitle = cur.roomQueueTitle,
+            videoMode = cur.videoExpanded,
+        )
+    }
+
+    /** 从本地房间队列移除一首未在播放的曲目。 */
+    fun removeRoomQueueItem(index: Int) {
+        val cur = _ui.value
+        if (!cur.isJoined || index !in cur.roomQueue.indices || index == cur.roomQueueIndex) return
+        val updated = cur.roomQueue.toMutableList().also { it.removeAt(index) }
+        val newIndex = if (cur.roomQueueIndex >= 0 && index < cur.roomQueueIndex) {
+            cur.roomQueueIndex - 1
+        } else {
+            cur.roomQueueIndex
+        }
+        _ui.update {
+            it.copy(
+                roomQueue = updated,
+                roomQueueIndex = if (updated.isEmpty()) -1 else newIndex,
+                roomQueueTitle = if (updated.isEmpty()) "" else it.roomQueueTitle,
+            )
+        }
+    }
+
+    /** 清空本地房间连播队列，不影响当前正在播放的曲目。 */
+    fun clearRoomQueue() {
+        val cur = _ui.value
+        if (!cur.isJoined) return
+        _ui.update {
+            it.copy(
+                roomQueue = emptyList(),
+                roomQueueIndex = -1,
+                roomQueueTitle = "",
+            )
+        }
+    }
+
     private fun startTrack(
         track: Track,
         queue: List<Track>,
@@ -722,6 +920,9 @@ class TogetherRoomManager(
             cid = track.cid,
             track = track,
         )
+        pendingSelfPlayForUrl = media.videoUrl
+        syncGraceUntilMs = System.currentTimeMillis() + 2_000L
+        mediaErrorRetriedForKey = false
         _ui.update {
             it.copy(
                 playback = newPb,
@@ -758,6 +959,30 @@ class TogetherRoomManager(
         applyAnchorImmediate(updated)
     }
 
+    fun setPlaybackRate(rate: Float) {
+        val cur = _ui.value
+        if (!cur.canControl) {
+            _ui.update { it.copy(errorBanner = "当前仅房主可调整倍速") }
+            return
+        }
+        if (cur.playback.videoUrl.isNullOrBlank()) return
+        val clamped = rate.coerceIn(0.5f, 2.0f)
+        val serverNow = System.currentTimeMillis() + cur.serverClockOffsetMs
+        val posSec = playerEngine.currentPositionMs() / 1000.0
+        val updated = cur.playback.copy(
+            playbackRate = clamped,
+            anchorTimeSec = posSec,
+            anchorServerTimeMs = serverNow,
+        )
+        rateCorrectionActive = false
+        syncGraceUntilMs = System.currentTimeMillis() + 800L
+        _ui.update { it.copy(playback = updated) }
+        withRemoteSyncGuard {
+            playerEngine.setPlaybackSpeed(clamped)
+        }
+        wsClient.sendSyncAction("rate", playbackRate = clamped)
+    }
+
     fun seekToMs(targetMs: Long) {
         val cur = _ui.value
         if (!cur.canControl) {
@@ -772,6 +997,7 @@ class TogetherRoomManager(
             anchorTimeSec = sec,
             anchorServerTimeMs = serverNow,
         )
+        syncGraceUntilMs = System.currentTimeMillis() + 800L
         _ui.update { it.copy(playback = updated, localPositionMs = safeMs) }
         withRemoteSyncGuard {
             playerEngine.dispatch(PlayerCommand.Seek(safeMs))
@@ -814,6 +1040,7 @@ class TogetherRoomManager(
         playback: TogetherPlaybackInfo,
         forceReload: Boolean,
         enrichedSeed: Track? = null,
+        bypassCache: Boolean = false,
     ) {
         val rawUrl = playback.videoUrl?.takeIf { it.isNotBlank() } ?: return
         val videoExpanded = _ui.value.videoExpanded
@@ -823,23 +1050,38 @@ class TogetherRoomManager(
             return
         }
         lastLoadedMediaKey = key
+        mediaErrorRetriedForKey = false
         val gen = ++mediaLoadGeneration
 
         resolveMediaJob?.cancel()
+        bufferTimeoutJob?.cancel()
         resolveMediaJob = scope.launch {
             _ui.update { it.copy(localIsLoading = true, errorBanner = null) }
+            if (_ui.value.members.size > 1) {
+                setLocalBuffering(true)
+                bufferTimeoutJob = scope.launch {
+                    delay(10_000L)
+                    if (gen == mediaLoadGeneration) {
+                        setLocalBuffering(false)
+                    }
+                }
+            }
             val baseTrack = enrichedSeed
                 ?: playback.track
                 ?: TogetherMediaCodec.decodeTrack(playback)
                 ?: run {
+                    bufferTimeoutJob?.cancel()
+                    setLocalBuffering(false)
                     _ui.update { it.copy(localIsLoading = false) }
                     return@launch
                 }
 
             val resolvedTrack = runCatching {
-                resolveTrackWithMeta(baseTrack, videoExpanded)
+                resolveTrackWithMeta(baseTrack, videoExpanded, bypassCache = bypassCache)
             }.getOrElse { err ->
                 Log.w(TAG, "Resolve room media failed: ${err.message}")
+                bufferTimeoutJob?.cancel()
+                setLocalBuffering(false)
                 _ui.update {
                     it.copy(
                         localIsLoading = false,
@@ -868,28 +1110,65 @@ class TogetherRoomManager(
             }
 
             ensurePlaybackService()
+            val shouldPlay = latestPb.isPlaying && _ui.value.bufferingMembers.isEmpty()
+            syncGraceUntilMs = System.currentTimeMillis() + 1_200L
+            rateCorrectionActive = false
             withRemoteSyncGuard {
-                playerEngine.setVolume(_ui.value.mediaVolume)
+                applyEffectiveMediaVolume()
+                playerEngine.setPlaybackSpeed(latestPb.playbackRate)
                 playerEngine.prepareTrack(resolvedTrack, asVideo = videoExpanded)
                 playerEngine.dispatch(
                     PlayerCommand.PlayTrack(
                         track = resolvedTrack,
                         queue = listOf(resolvedTrack),
                         startPositionMs = startPosMs,
+                        playWhenReady = shouldPlay,
                     ),
                 )
-                if (!latestPb.isPlaying) {
-                    playerEngine.dispatch(PlayerCommand.Pause)
-                }
             }
         }
     }
 
-    private suspend fun resolveTrackWithMeta(seed: Track, videoMode: Boolean): Track =
+    private fun onLocalPlaybackError(error: PlaybackException) {
+        val cur = _ui.value
+        if (!cur.isJoined || cur.playback.videoUrl.isNullOrBlank()) return
+        if (mediaErrorRetriedForKey) {
+            setLocalBuffering(false)
+            _ui.update { it.copy(errorBanner = "播放失败：${error.errorCodeName}，请尝试切换听歌/看视频或换一首") }
+            return
+        }
+        mediaErrorRetriedForKey = true
+        val track = cur.playback.track ?: TogetherMediaCodec.decodeTrack(cur.playback) ?: return
+        val cacheKey = cacheKeyFor(track, cur.videoExpanded)
+        synchronized(resolvedTrackCache) { resolvedTrackCache.remove(cacheKey) }
+        Log.w(TAG, "Room playback error (${error.errorCodeName}), retrying stream resolution")
+        handlePlaybackChanged(cur.playback, forceReload = true, enrichedSeed = track, bypassCache = true)
+    }
+
+    private fun cacheKeyFor(track: Track, videoMode: Boolean): String =
+        "${track.bvid}:${track.cid}:$videoMode:${qualityQnProvider()}"
+
+    private suspend fun resolveTrackWithMeta(
+        seed: Track,
+        videoMode: Boolean,
+        bypassCache: Boolean = false,
+    ): Track =
         withContext(Dispatchers.IO) {
             if (seed.bvid.isBlank() && !seed.streamUrl.isNullOrBlank()) {
                 return@withContext seed
             }
+            val cacheKey = cacheKeyFor(seed, videoMode)
+            if (!bypassCache && seed.bvid.isNotBlank()) {
+                val now = System.currentTimeMillis()
+                synchronized(resolvedTrackCache) {
+                    val hit = resolvedTrackCache[cacheKey]
+                    if (hit != null && now - hit.first < STREAM_CACHE_TTL_MS && !hit.second.streamUrl.isNullOrBlank()) {
+                        return@withContext hit.second
+                    }
+                    resolvedTrackCache.remove(cacheKey)
+                }
+            }
+
             var enriched = metaCache[seed.bvid]?.let { cached ->
                 seed.copy(
                     title = if (seed.title.isBlank() || seed.title == seed.bvid) cached.title else seed.title,
@@ -919,11 +1198,23 @@ class TogetherRoomManager(
                 }
             }
 
-            biliApi.resolvePlayUrl(
+            val resolved = biliApi.resolvePlayUrl(
                 track = enriched,
                 preferredQn = qualityQnProvider(),
                 videoMode = videoMode,
             )
+            if (resolved.bvid.isNotBlank() && !resolved.streamUrl.isNullOrBlank()) {
+                val key = cacheKeyFor(resolved, videoMode)
+                synchronized(resolvedTrackCache) {
+                    resolvedTrackCache.remove(key)
+                    resolvedTrackCache[key] = System.currentTimeMillis() to resolved
+                    while (resolvedTrackCache.size > STREAM_CACHE_CAPACITY) {
+                        val oldestKey = resolvedTrackCache.keys.iterator().next()
+                        resolvedTrackCache.remove(oldestKey)
+                    }
+                }
+            }
+            resolved
         }
 
     private fun applyAnchorImmediate(pb: TogetherPlaybackInfo) {
@@ -931,10 +1222,11 @@ class TogetherRoomManager(
         val serverNow = System.currentTimeMillis() + _ui.value.serverClockOffsetMs
         val expectedMs = pb.expectedPositionMs(serverNow)
         val curPos = playerEngine.currentPositionMs()
-        val diff = kotlin.math.abs(curPos - expectedMs)
+        val diff = abs(curPos - expectedMs)
 
+        rateCorrectionActive = false
         withRemoteSyncGuard {
-            if (diff > 1_200L) {
+            if (diff > 1_000L) {
                 playerEngine.dispatch(PlayerCommand.Seek(expectedMs))
             }
             playerEngine.setPlaybackSpeed(pb.playbackRate)
@@ -946,22 +1238,64 @@ class TogetherRoomManager(
         }
     }
 
+    private fun setLocalBuffering(buffering: Boolean) {
+        val cur = _ui.value
+        if (!cur.isJoined) {
+            localBufferingReported = false
+            return
+        }
+        val effective = buffering && cur.members.size > 1
+        if (effective != localBufferingReported) {
+            localBufferingReported = effective
+            wsClient.sendBufferState(effective)
+        }
+    }
+
+    private fun updateVoiceDucking(members: List<TogetherMember>, selfId: String) {
+        val someoneSpeaking = members.any { it.userId != selfId && it.isSpeaking && !it.isMuted }
+        if (someoneSpeaking) {
+            duckRestoreJob?.cancel()
+            duckRestoreJob = null
+            if (!isDucked) {
+                isDucked = true
+                applyEffectiveMediaVolume()
+            }
+        } else if (isDucked && duckRestoreJob?.isActive != true) {
+            duckRestoreJob = scope.launch {
+                delay(1_000L)
+                isDucked = false
+                applyEffectiveMediaVolume()
+            }
+        }
+    }
+
+    private fun applyEffectiveMediaVolume() {
+        val base = _ui.value.mediaVolume
+        val factor = if (isDucked) 0.35f else 1.0f
+        playerEngine.setVolume((base * factor).coerceIn(0f, 1f))
+    }
+
     private fun startSyncLoop() {
         syncLoopJob?.cancel()
         syncLoopJob = scope.launch {
             while (isActive && _ui.value.isJoined) {
-                delay(650L)
+                delay(500L)
                 val cur = _ui.value
                 val posMs = playerEngine.currentPositionMs()
                 val durMs = playerEngine.currentDurationMs().takeIf { it > 0L }
                     ?: cur.playback.track?.durationMs
                     ?: ((cur.playback.durationSec ?: 0.0) * 1000.0).toLong()
                 val playing = playerEngine.isPlayerPlaying()
+                val pbState = playerEngine.currentPlaybackState()
                 val buffering = playerEngine.isPlayerBuffering() && !cur.playback.videoUrl.isNullOrBlank()
 
-                if (buffering != localBufferingReported && !cur.localIsLoading) {
-                    localBufferingReported = buffering
-                    wsClient.sendBufferState(buffering)
+                if (!cur.localIsLoading) {
+                    if (pbState == Player.STATE_READY && !buffering) {
+                        bufferTimeoutJob?.cancel()
+                        setLocalBuffering(false)
+                    } else if (buffering) {
+                        setLocalBuffering(true)
+                    }
                 }
 
                 _ui.update {
@@ -1008,35 +1342,62 @@ class TogetherRoomManager(
                         }
                         continue
                     }
-                    if (!playing && !buffering) {
+                    if (!playing && !buffering && pbState == Player.STATE_READY) {
                         withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Play) }
                     }
-                    val drift = posMs - boundedExpected
-                    val absDrift = kotlin.math.abs(drift)
-                    if (absDrift > 2_300L) {
-                        rateRestoreJob?.cancel()
-                        withRemoteSyncGuard {
-                            playerEngine.setPlaybackSpeed(cur.playback.playbackRate)
-                            playerEngine.dispatch(PlayerCommand.Seek(boundedExpected))
-                        }
-                    } else if (absDrift > 480L && rateRestoreJob?.isActive != true) {
-                        val factor = if (drift < 0L) 1.07f else 0.93f
-                        val nudgeRate = (cur.playback.playbackRate * factor).coerceIn(0.5f, 2.0f)
-                        withRemoteSyncGuard { playerEngine.setPlaybackSpeed(nudgeRate) }
-                        rateRestoreJob = scope.launch {
-                            delay(1_400L)
-                            withRemoteSyncGuard {
-                                playerEngine.setPlaybackSpeed(_ui.value.playback.playbackRate)
-                            }
-                        }
-                    }
-                } else {
-                    if (playing) {
-                        withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Pause) }
-                    }
-                    if (kotlin.math.abs(posMs - boundedExpected) > 1_200L) {
-                        withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Seek(boundedExpected)) }
-                    }
+                } else if (playing) {
+                    withRemoteSyncGuard { playerEngine.dispatch(PlayerCommand.Pause) }
+                }
+
+                evaluateAndApplyDrift(cur, posMs = posMs, expectedOverrideMs = boundedExpected)
+            }
+        }
+    }
+
+    private fun evaluateAndApplyDrift(
+        cur: TogetherUiState,
+        posMs: Long = playerEngine.currentPositionMs(),
+        expectedOverrideMs: Long? = null,
+    ) {
+        if (cur.localIsLoading || cur.playback.videoUrl.isNullOrBlank() || applyingRemoteSync) return
+        if (cur.bufferingMembers.isNotEmpty()) return
+
+        val durMs = cur.localDurationMs
+        val serverNow = System.currentTimeMillis() + cur.serverClockOffsetMs
+        val rawExpected = expectedOverrideMs ?: cur.playback.expectedPositionMs(serverNow)
+        val expectedMs = if (durMs > 1_000L) rawExpected.coerceIn(0L, durMs) else rawExpected
+        val nowMs = System.currentTimeMillis()
+
+        val decision = TogetherSyncDrift.evaluate(
+            localPosMs = posMs,
+            expectedMs = expectedMs,
+            isPlaying = cur.playback.isPlaying,
+            baseRate = cur.playback.playbackRate,
+            rateCorrectionActive = rateCorrectionActive,
+            inGraceWindow = nowMs < syncGraceUntilMs,
+            canSeekNow = nowMs - lastCorrectiveSeekAtMs >= 2_500L,
+        )
+
+        when (decision) {
+            TogetherSyncDrift.Decision.None -> Unit
+            is TogetherSyncDrift.Decision.Seek -> {
+                lastCorrectiveSeekAtMs = nowMs
+                rateCorrectionActive = false
+                withRemoteSyncGuard {
+                    playerEngine.setPlaybackSpeed(cur.playback.playbackRate)
+                    playerEngine.dispatch(PlayerCommand.Seek(decision.targetMs))
+                }
+            }
+            is TogetherSyncDrift.Decision.NudgeRate -> {
+                rateCorrectionActive = true
+                withRemoteSyncGuard {
+                    playerEngine.setPlaybackSpeed(decision.rate)
+                }
+            }
+            is TogetherSyncDrift.Decision.RestoreRate -> {
+                rateCorrectionActive = false
+                withRemoteSyncGuard {
+                    playerEngine.setPlaybackSpeed(decision.baseRate)
                 }
             }
         }
@@ -1067,6 +1428,67 @@ class TogetherRoomManager(
 
     companion object {
         private const val TAG = "TogetherRoomManager"
+        private const val STREAM_CACHE_TTL_MS = 15 * 60 * 1000L
+        private const val STREAM_CACHE_CAPACITY = 24
         private val ROOM_ID_REGEX = Regex("^[A-Za-z0-9_-]{3,32}$")
+
+        internal fun mergeHeartbeatMembers(
+            current: List<TogetherMember>,
+            incoming: List<TogetherMember>,
+            hostId: String,
+        ): List<TogetherMember> {
+            val prevById = current.associateBy { it.userId }
+            return incoming.map { m ->
+                val prev = prevById[m.userId]
+                m.copy(
+                    isHost = m.isHost || (hostId.isNotBlank() && m.userId == hostId) || (prev?.isHost == true && hostId.isBlank()),
+                    isAway = m.isAway || (prev?.isAway == true),
+                    joinedAt = if (m.joinedAt > 0L) m.joinedAt else (prev?.joinedAt ?: 0L),
+                )
+            }
+        }
+    }
+}
+
+internal object TogetherSyncDrift {
+    sealed interface Decision {
+        data object None : Decision
+        data class Seek(val targetMs: Long) : Decision
+        data class NudgeRate(val rate: Float) : Decision
+        data class RestoreRate(val baseRate: Float) : Decision
+    }
+
+    fun evaluate(
+        localPosMs: Long,
+        expectedMs: Long,
+        isPlaying: Boolean,
+        baseRate: Float,
+        rateCorrectionActive: Boolean,
+        inGraceWindow: Boolean,
+        canSeekNow: Boolean,
+    ): Decision {
+        if (inGraceWindow) return Decision.None
+        val drift = localPosMs - expectedMs
+        val absDrift = abs(drift)
+
+        if (isPlaying) {
+            if (absDrift > 2_000L && canSeekNow) {
+                return Decision.Seek(expectedMs)
+            }
+            if (absDrift > 450L) {
+                val factor = if (drift < 0L) 1.05f else 0.95f
+                val nudge = (baseRate * factor).coerceIn(0.25f, 4.0f)
+                return Decision.NudgeRate(nudge)
+            }
+            if (rateCorrectionActive && absDrift <= 180L) {
+                return Decision.RestoreRate(baseRate)
+            }
+            return Decision.None
+        }
+
+        if (absDrift > 1_200L && canSeekNow) {
+            return Decision.Seek(expectedMs)
+        }
+        return Decision.None
     }
 }

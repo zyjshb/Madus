@@ -81,10 +81,16 @@ fun LiquidBackground(modifier: Modifier = Modifier, coverUrl: String? = null) {
     Box(modifier.fillMaxSize().clip(RectangleShape)) {
         if (!path.isNullOrBlank()) {
             val file = java.io.File(path)
+            val dm = context.resources.displayMetrics
+            val maxW = dm.widthPixels.coerceIn(720, 1920)
+            val maxH = dm.heightPixels.coerceIn(1080, 1920)
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(file)
-                    .memoryCacheKey("$path-${tokens.wallpaperStamp}-${file.lastModified()}")
+                    .size(maxW, maxH)
+                    .precision(coil.size.Precision.INEXACT)
+                    .allowRgb565(true)
+                    .memoryCacheKey("$path-${tokens.wallpaperStamp}-${file.lastModified()}-${maxW}x$maxH")
                     .diskCacheKey("$path-${tokens.wallpaperStamp}")
                     .crossfade(280)
                     .build(),

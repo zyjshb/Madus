@@ -153,6 +153,8 @@ data class TogetherUiState(
     val canControl: Boolean get() = isHost || controlMode == TogetherControlMode.EVERYONE
     val hasNextInQueue: Boolean
         get() = roomQueue.isNotEmpty() && roomQueueIndex in 0 until roomQueue.lastIndex
+    val hasPreviousInQueue: Boolean
+        get() = roomQueue.isNotEmpty() && roomQueueIndex > 0
 }
 
 const val DEFAULT_TOGETHER_SERVER_URL = "http://1.14.70.149:8080"

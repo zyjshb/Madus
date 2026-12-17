@@ -17,6 +17,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -64,6 +66,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
@@ -81,10 +84,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,11 +97,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -105,6 +112,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.madus.mobile.data.AppearanceMode
 import com.madus.mobile.domain.MusicSourceType
 import com.madus.mobile.domain.Track
+import com.madus.mobile.data.TrackCacheStore
 import com.madus.mobile.together.DEFAULT_TOGETHER_SERVER_URL
 import com.madus.mobile.together.TogetherChatMessage
 import com.madus.mobile.together.TogetherConnectionState
@@ -130,6 +138,8 @@ fun TogetherScreen(
     defaultNickname: String,
     currentSoloTrack: Track?,
     recentTracks: List<Track>,
+    recommendTracks: List<Track>,
+    cachedTracks: List<TrackCacheStore.CachedTrack>,
     onMinimizeRoom: () -> Unit,
     onJoinRoom: (roomId: String, nickname: String, password: String?, initialTrack: Track?) -> Unit,
     onLeaveRoom: () -> Unit,
@@ -137,10 +147,18 @@ fun TogetherScreen(
     onPickTrack: (Track) -> Unit,
     onPlayQueue: (List<Track>, Int, String, Boolean) -> Unit,
     onSkipNext: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onVideoModeChange: (Boolean) -> Unit,
     onImportPlaylist: () -> Unit,
+    onCollectTrack: (Track) -> Unit,
+    onCacheCurrent: () -> Unit,
+    onRefreshCache: () -> Unit,
+    onRemoveFromQueue: (Int) -> Unit,
+    onClearQueue: () -> Unit,
     onExitLobby: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekToMs: (Long) -> Unit,
+    onSetPlaybackRate: (Float) -> Unit = {},
     onToggleVideoExpanded: () -> Unit,
     onToggleControlMode: () -> Unit,
     onToggleMic: () -> Unit,
@@ -168,14 +186,24 @@ fun TogetherScreen(
         TogetherRoomStage(
             state = state,
             recentTracks = recentTracks,
+            recommendTracks = recommendTracks,
+            cachedTracks = cachedTracks,
             onMinimizeRoom = onMinimizeRoom,
             onLeaveRoom = onLeaveRoom,
             onPickTrack = onPickTrack,
             onPlayQueue = onPlayQueue,
             onSkipNext = onSkipNext,
+            onSkipPrevious = onSkipPrevious,
+            onVideoModeChange = onVideoModeChange,
             onImportPlaylist = onImportPlaylist,
+            onCollectTrack = onCollectTrack,
+            onCacheCurrent = onCacheCurrent,
+            onRefreshCache = onRefreshCache,
+            onRemoveFromQueue = onRemoveFromQueue,
+            onClearQueue = onClearQueue,
             onTogglePlayPause = onTogglePlayPause,
             onSeekToMs = onSeekToMs,
+            onSetPlaybackRate = onSetPlaybackRate,
             onToggleVideoExpanded = onToggleVideoExpanded,
             onToggleControlMode = onToggleControlMode,
             onToggleMic = onToggleMic,
@@ -521,14 +549,24 @@ private fun TogetherLobby(
 private fun TogetherRoomStage(
     state: TogetherUiState,
     recentTracks: List<Track>,
+    recommendTracks: List<Track>,
+    cachedTracks: List<TrackCacheStore.CachedTrack>,
     onMinimizeRoom: () -> Unit,
     onLeaveRoom: () -> Unit,
     onPickTrack: (Track) -> Unit,
     onPlayQueue: (List<Track>, Int, String, Boolean) -> Unit,
     onSkipNext: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    onVideoModeChange: (Boolean) -> Unit,
     onImportPlaylist: () -> Unit,
+    onCollectTrack: (Track) -> Unit,
+    onCacheCurrent: () -> Unit,
+    onRefreshCache: () -> Unit,
+    onRemoveFromQueue: (Int) -> Unit,
+    onClearQueue: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekToMs: (Long) -> Unit,
+    onSetPlaybackRate: (Float) -> Unit = {},
     onToggleVideoExpanded: () -> Unit,
     onToggleControlMode: () -> Unit,
     onToggleMic: () -> Unit,
@@ -575,6 +613,7 @@ private fun TogetherRoomStage(
             onExitFullscreen = { fullscreenVideo = false },
             onTogglePlayPause = onTogglePlayPause,
             onSeekToMs = onSeekToMs,
+            onSetPlaybackRate = onSetPlaybackRate,
             onToggleMic = onToggleMic,
             onToggleDanmaku = onToggleDanmaku,
         )
@@ -825,6 +864,13 @@ private fun TogetherRoomStage(
                                             active = state.playback.isPlaying,
                                             onClick = onTogglePlayPause,
                                         )
+                                        if (state.hasPreviousInQueue) {
+                                            TogetherSmallChip(
+                                                label = "上一首",
+                                                icon = Icons.Default.SkipPrevious,
+                                                onClick = onSkipPrevious,
+                                            )
+                                        }
                                         if (state.hasNextInQueue) {
                                             TogetherSmallChip(
                                                 label = "下一首",
@@ -852,8 +898,24 @@ private fun TogetherRoomStage(
                         if (state.danmakuEnabled) {
                             TogetherDanmakuPreview(
                                 messages = state.chatMessages,
+                                isPlaying = state.localIsPlaying,
                                 modifier = Modifier.fillMaxSize(),
                             )
+                        }
+                        if (state.bufferingMembers.isNotEmpty() && !state.localIsLoading) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.Center)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color.Black.copy(alpha = 0.65f))
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = "等待 ${state.bufferingMembers.joinToString("、")} 缓冲中…",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
                         }
                         if (state.localIsLoading) {
                             Box(
@@ -930,6 +992,13 @@ private fun TogetherRoomStage(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (state.canControl) {
+                            Spacer(Modifier.width(6.dp))
+                            VideoRateChip(
+                                rate = state.playback.playbackRate,
+                                onSelectRate = onSetPlaybackRate,
+                            )
+                        }
                     }
                 }
             }
@@ -940,7 +1009,7 @@ private fun TogetherRoomStage(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(state.members, key = { it.userId }) { member ->
+            items(state.members.distinctBy { it.userId }, key = { it.userId }) { member ->
                 MemberVoiceChip(
                     member = member,
                     isSelf = member.userId == state.selfUserId,
@@ -976,7 +1045,7 @@ private fun TogetherRoomStage(
             TogetherSmallChip(
                 label = "点歌",
                 icon = Icons.AutoMirrored.Filled.QueueMusic,
-                active = state.canControl,
+                active = showSongSheet,
                 onClick = { showSongSheet = true },
             )
         }
@@ -1045,7 +1114,7 @@ private fun TogetherRoomStage(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
-                    items(state.chatMessages, key = { it.id }) { msg ->
+                    items(state.chatMessages.distinctBy { it.id }, key = { it.id }) { msg ->
                         ChatBubbleRow(
                             msg = msg,
                             isSelf = msg.userId == state.selfUserId,
@@ -1163,9 +1232,24 @@ private fun TogetherRoomStage(
     if (showSongSheet) {
         TogetherPickSongSheet(
             recentTracks = recentTracks,
+            recommendTracks = recommendTracks,
+            cachedTracks = cachedTracks,
+            currentTrack = state.playback.track,
+            roomQueue = state.roomQueue,
+            roomQueueIndex = state.roomQueueIndex,
+            roomQueueTitle = state.roomQueueTitle,
+            initialVideoMode = state.videoExpanded,
             onPick = onPickTrack,
             onPlayQueue = onPlayQueue,
             onImportPlaylist = onImportPlaylist,
+            onCollectTrack = onCollectTrack,
+            onCacheCurrent = onCacheCurrent,
+            onRefreshCache = onRefreshCache,
+            onRemoveFromQueue = onRemoveFromQueue,
+            onClearQueue = onClearQueue,
+            onSkipNext = onSkipNext,
+            onSkipPrevious = onSkipPrevious,
+            onVideoModeChange = onVideoModeChange,
             onDismiss = { showSongSheet = false },
         )
     }
@@ -1177,6 +1261,7 @@ private fun TogetherFullscreenVideoOverlay(
     onExitFullscreen: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekToMs: (Long) -> Unit,
+    onSetPlaybackRate: (Float) -> Unit,
     onToggleMic: () -> Unit,
     onToggleDanmaku: () -> Unit,
 ) {
@@ -1184,6 +1269,8 @@ private fun TogetherFullscreenVideoOverlay(
     val view = LocalView.current
     val activity = context as? Activity
     var showControls by remember { mutableStateOf(true) }
+    var draggingSlider by remember { mutableStateOf(false) }
+    var sliderPosFraction by remember { mutableFloatStateOf(0f) }
 
     BackHandler { onExitFullscreen() }
 
@@ -1209,7 +1296,11 @@ private fun TogetherFullscreenVideoOverlay(
     }
 
     val durMs = state.localDurationMs.coerceAtLeast(0L)
-    val posMs = state.localPositionMs.coerceAtLeast(0L)
+    val posMs = if (draggingSlider && durMs > 0L) {
+        (sliderPosFraction * durMs).toLong()
+    } else {
+        state.localPositionMs.coerceAtLeast(0L)
+    }
     val progress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
 
     Box(
@@ -1220,7 +1311,26 @@ private fun TogetherFullscreenVideoOverlay(
     ) {
         BiliPlayerSurface(fit = true, modifier = Modifier.fillMaxSize())
         if (state.danmakuEnabled) {
-            TogetherDanmakuPreview(messages = state.chatMessages, modifier = Modifier.fillMaxSize())
+            TogetherDanmakuPreview(
+                messages = state.chatMessages,
+                isPlaying = state.localIsPlaying,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (state.bufferingMembers.isNotEmpty() && !state.localIsLoading) {
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "等待 ${state.bufferingMembers.joinToString("、")} 缓冲中…",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
         }
 
         AnimatedVisibility(
@@ -1285,8 +1395,18 @@ private fun TogetherFullscreenVideoOverlay(
                         }
                     }
                     Slider(
-                        value = progress,
-                        onValueChange = { if (state.canControl && durMs > 0L) onSeekToMs((it * durMs).toLong()) },
+                        value = if (draggingSlider) sliderPosFraction else progress,
+                        onValueChange = { frac ->
+                            if (!state.canControl || durMs <= 0L) return@Slider
+                            draggingSlider = true
+                            sliderPosFraction = frac
+                        },
+                        onValueChangeFinished = {
+                            if (draggingSlider && durMs > 0L) {
+                                onSeekToMs((sliderPosFraction * durMs).toLong())
+                            }
+                            draggingSlider = false
+                        },
                         enabled = state.canControl && durMs > 0L,
                         modifier = Modifier.weight(1f),
                     )
@@ -1296,40 +1416,142 @@ private fun TogetherFullscreenVideoOverlay(
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
                     )
+                    if (state.canControl) {
+                        Spacer(Modifier.width(8.dp))
+                        VideoOverlayBadge(
+                            text = "${formatRateLabel(state.playback.playbackRate)}x",
+                            onClick = { onSetPlaybackRate(nextPlaybackRate(state.playback.playbackRate)) },
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+private class ActiveDanmakuItem(
+    val id: String,
+    val text: String,
+    val lane: Int,
+    var progress: Float = 0f,
+)
+
 @Composable
 private fun TogetherDanmakuPreview(
     messages: List<TogetherChatMessage>,
+    isPlaying: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val recentDanmaku = remember(messages) {
-        messages.filter { !it.isSystem && it.sendAsDanmaku }.takeLast(4)
+    val active = remember { mutableStateListOf<ActiveDanmakuItem>() }
+    val seenIds = remember { HashSet<String>() }
+    var nextLane by remember { mutableStateOf(0) }
+
+    LaunchedEffect(messages) {
+        val now = System.currentTimeMillis()
+        for (msg in messages) {
+            if (msg.isSystem || !msg.sendAsDanmaku) continue
+            if (!seenIds.add(msg.id)) continue
+            if (now - msg.timestamp > 8_000L) continue
+            val lane = nextLane % 5
+            nextLane += 1
+            active.add(
+                ActiveDanmakuItem(
+                    id = msg.id,
+                    text = "${msg.nickname}: ${msg.content}",
+                    lane = lane,
+                ),
+            )
+            if (active.size > 24) {
+                active.removeAt(0)
+            }
+        }
     }
-    Column(
-        modifier = modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        recentDanmaku.forEach { msg ->
+
+    LaunchedEffect(isPlaying, active.size) {
+        if (!isPlaying || active.isEmpty()) return@LaunchedEffect
+        var lastNs = 0L
+        while (active.isNotEmpty() && isPlaying) {
+            withFrameNanos { frameNs ->
+                if (lastNs != 0L) {
+                    val dtSec = ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.1f)
+                    val delta = dtSec / 6.5f
+                    for (i in active.lastIndex downTo 0) {
+                        val item = active[i]
+                        item.progress += delta
+                        if (item.progress >= 1.15f) {
+                            active.removeAt(i)
+                        }
+                    }
+                }
+                lastNs = frameNs
+            }
+        }
+    }
+
+    if (active.isEmpty()) return
+
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier = modifier) {
+        val widthPx = with(density) { maxWidth.toPx() }
+        val laneHeightDp = 26.dp
+        active.forEach { item ->
+            val xPx = widthPx * (1.0f - item.progress * 1.45f)
             Box(
                 modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            x = xPx.toInt(),
+                            y = with(density) { (8.dp + laneHeightDp * item.lane).roundToPx() },
+                        )
+                    }
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 8.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = "${msg.nickname}: ${msg.content}",
+                    text = item.text,
                     color = Color.White,
                     fontSize = 12.sp,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    softWrap = false,
                 )
             }
         }
+    }
+}
+
+private val PLAYBACK_RATE_STEPS = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+private fun nextPlaybackRate(current: Float): Float {
+    val idx = PLAYBACK_RATE_STEPS.indexOfFirst { kotlin.math.abs(it - current) < 0.05f }
+    return if (idx < 0) 1.0f else PLAYBACK_RATE_STEPS[(idx + 1) % PLAYBACK_RATE_STEPS.size]
+}
+
+private fun formatRateLabel(rate: Float): String =
+    if (rate % 1.0f == 0f) rate.toInt().toString() else rate.toString()
+
+@Composable
+private fun VideoRateChip(
+    rate: Float,
+    onSelectRate: (Float) -> Unit,
+) {
+    val tokens = appearanceTokens()
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(tokens.cornerSm))
+            .border(
+                tokens.borderWidth,
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                RoundedCornerShape(tokens.cornerSm),
+            )
+            .clickable { onSelectRate(nextPlaybackRate(rate)) }
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = "${formatRateLabel(rate)}x",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 

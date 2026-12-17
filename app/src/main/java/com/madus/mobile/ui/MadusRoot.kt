@@ -451,7 +451,7 @@ fun MadusRoot(
             }
         },
     ) { padding ->
-        val hazeState = rememberHazeState()
+        val bgHazeState = rememberHazeState()
         val density = LocalDensity.current
         val showMiniNow = liquid && playback.current != null &&
             !onRecommend &&
@@ -464,10 +464,17 @@ fun MadusRoot(
             chromeBottom = LiquidChromeMetrics.contentBottom(showMiniNow)
         }
         CompositionLocalProvider(
-            LocalHazeState provides hazeState.takeIf { liquid },
+            LocalHazeState provides bgHazeState.takeIf { liquid },
             LocalLiquidChromeBottom provides chromeBottom,
         ) {
         Box(Modifier.fillMaxSize()) {
+        if (liquid) {
+            LiquidBackground(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .hazeSource(bgHazeState),
+            )
+        }
         val contentPad = if (liquid) {
             androidx.compose.foundation.layout.PaddingValues(
                 top = padding.calculateTopPadding(),
@@ -479,12 +486,8 @@ fun MadusRoot(
         Box(
             Modifier
                 .padding(contentPad)
-                .fillMaxSize()
-                .then(if (liquid) Modifier.hazeSource(hazeState) else Modifier),
+                .fillMaxSize(),
         ) {
-            if (liquid) {
-                LiquidBackground()
-            }
             // 超长曲听太久：顶部轻提示条（像通知，不挡操作）
             if (!longPlayHint.isNullOrBlank()) {
                 Surface(
@@ -729,6 +732,8 @@ fun MadusRoot(
                         defaultNickname = defaultNick,
                         currentSoloTrack = playback.current.takeIf { !togetherState.isJoined },
                         recentTracks = home.recent,
+                        recommendTracks = recommend.feed,
+                        cachedTracks = cacheManager.items,
                         onMinimizeRoom = { selectRootTab(RootTab.Home) },
                         onJoinRoom = { rId, nick, pwd, initial ->
                             tm.joinRoom(rId, nick, pwd, initial)
@@ -740,10 +745,18 @@ fun MadusRoot(
                             tm.playQueue(tracks, index, title, videoMode)
                         },
                         onSkipNext = tm::skipToNext,
+                        onSkipPrevious = tm::skipToPrevious,
+                        onVideoModeChange = tm::setVideoExpanded,
                         onImportPlaylist = { vm.openImportPlaylistSheet() },
+                        onCollectTrack = { track -> vm.openCollectSheet(track) },
+                        onCacheCurrent = { vm.cacheCurrentTrack() },
+                        onRefreshCache = { vm.refreshCacheManager() },
+                        onRemoveFromQueue = tm::removeRoomQueueItem,
+                        onClearQueue = tm::clearRoomQueue,
                         onExitLobby = { selectRootTab(RootTab.Recommend) },
                         onTogglePlayPause = tm::togglePlayPause,
                         onSeekToMs = tm::seekToMs,
+                        onSetPlaybackRate = tm::setPlaybackRate,
                         onToggleVideoExpanded = tm::toggleVideoExpanded,
                         onToggleControlMode = tm::toggleControlMode,
                         onToggleMic = {

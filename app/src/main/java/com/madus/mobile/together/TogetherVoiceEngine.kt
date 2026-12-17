@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
@@ -28,8 +29,8 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
 class TogetherVoiceEngine(
     private val context: Context,
@@ -47,6 +48,7 @@ class TogetherVoiceEngine(
     }
 
     private val appContext = context.applicationContext
+    private val rtcLock = Any()
     private val peers = ConcurrentHashMap<String, PeerConnection>()
     private val remoteAudioTracks = ConcurrentHashMap<String, AudioTrack>()
     private val pendingIce = ConcurrentHashMap<String, MutableList<IceCandidate>>()
@@ -199,7 +201,12 @@ class TogetherVoiceEngine(
     fun setMicEnabled(enabled: Boolean) {
         this.micEnabled = enabled
         ensureSystemMicNotMuted()
-        localAudioTrack?.setEnabled(enabled)
+        synchronized(rtcLock) {
+            if (!disposed) {
+                runCatching { localAudioTrack?.setEnabled(enabled) }
+            }
+        }
+        applyAudioRouting()
         if (!enabled && localSpeaking) {
             localSpeaking = false
             callbacks.onLocalSpeakingChanged(false)
@@ -223,6 +230,16 @@ class TogetherVoiceEngine(
         runCatching {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             am.isMicrophoneMute = false
+            val needsCommMode = micEnabled || peers.isNotEmpty()
+            if (!needsCommMode) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { am.clearCommunicationDevice() }
+                }
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+                am.mode = AudioManager.MODE_NORMAL
+                return
+            }
             am.mode = AudioManager.MODE_IN_COMMUNICATION
 
             // 若连了蓝牙耳机或有线耳机，不强行抢回外放
@@ -282,87 +299,93 @@ class TogetherVoiceEngine(
                 connectToPeer(peerId, initiateOffer = initiate)
             }
         }
+        applyAudioRouting()
     }
 
-    @Synchronized
-    private fun connectToPeer(peerId: String, initiateOffer: Boolean): PeerConnection? {
-        if (disposed || !initialized) return null
-        peers[peerId]?.let { return it }
-        val pcFactory = factory ?: return null
+    private fun connectToPeer(peerId: String, initiateOffer: Boolean): PeerConnection? =
+        synchronized(rtcLock) {
+            if (disposed || !initialized) return null
+            peers[peerId]?.let { return it }
+            val pcFactory = factory ?: return null
 
-        val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-        }
+            val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            }
 
-        val pc = pcFactory.createPeerConnection(
-            rtcConfig,
-            object : PeerConnection.Observer {
-                override fun onIceCandidate(candidate: IceCandidate?) {
-                    if (candidate == null || disposed) return
-                    callbacks.onSendIce(peerId, candidate.sdp, candidate.sdpMid, candidate.sdpMLineIndex)
-                }
+            val pc = pcFactory.createPeerConnection(
+                rtcConfig,
+                object : PeerConnection.Observer {
+                    override fun onIceCandidate(candidate: IceCandidate?) {
+                        if (candidate == null || disposed) return
+                        callbacks.onSendIce(peerId, candidate.sdp, candidate.sdpMid, candidate.sdpMLineIndex)
+                    }
 
-                override fun onTrack(transceiver: RtpTransceiver?) {
-                    val track = transceiver?.receiver?.track() as? AudioTrack ?: return
-                    track.setEnabled(true)
-                    runCatching { track.setVolume(voiceGain.toDouble()) }
-                    remoteAudioTracks[peerId] = track
-                }
+                    override fun onTrack(transceiver: RtpTransceiver?) {
+                        if (disposed) return
+                        val track = transceiver?.receiver?.track() as? AudioTrack ?: return
+                        runCatching {
+                            track.setEnabled(true)
+                            track.setVolume(voiceGain.toDouble())
+                        }
+                        remoteAudioTracks[peerId] = track
+                    }
 
-                override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-                    val track = receiver?.track() as? AudioTrack ?: return
-                    track.setEnabled(true)
-                    runCatching { track.setVolume(voiceGain.toDouble()) }
-                    remoteAudioTracks[peerId] = track
-                }
+                    override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
+                        if (disposed) return
+                        val track = receiver?.track() as? AudioTrack ?: return
+                        runCatching {
+                            track.setEnabled(true)
+                            track.setVolume(voiceGain.toDouble())
+                        }
+                        remoteAudioTracks[peerId] = track
+                    }
 
-                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                    if (state == PeerConnection.IceConnectionState.FAILED) {
-                        if (selfUserId < peerId) {
+                    override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                        if (disposed) return
+                        if (state == PeerConnection.IceConnectionState.FAILED && selfUserId < peerId) {
                             scope.launch {
                                 val cur = peers[peerId] ?: return@launch
                                 createAndSendOffer(peerId, cur, iceRestart = true)
                             }
                         }
                     }
-                }
 
-                override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
-                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-                override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {}
-                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-                override fun onAddStream(stream: MediaStream?) {}
-                override fun onRemoveStream(stream: MediaStream?) {}
-                override fun onDataChannel(dataChannel: DataChannel?) {}
-                override fun onRenegotiationNeeded() {}
-            },
-        ) ?: return null
+                    override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
+                    override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+                    override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {}
+                    override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+                    override fun onAddStream(stream: MediaStream?) {}
+                    override fun onRemoveStream(stream: MediaStream?) {}
+                    override fun onDataChannel(dataChannel: DataChannel?) {}
+                    override fun onRenegotiationNeeded() {}
+                },
+            ) ?: return null
 
-        localAudioTrack?.let { track ->
-            runCatching { pc.addTrack(track, listOf(STREAM_ID)) }
+            localAudioTrack?.let { track ->
+                runCatching { pc.addTrack(track, listOf(STREAM_ID)) }
+            }
+            peers[peerId] = pc
+
+            if (initiateOffer) {
+                scope.launch { createAndSendOffer(peerId, pc) }
+            }
+            pc
         }
-        peers[peerId] = pc
-
-        if (initiateOffer) {
-            scope.launch { createAndSendOffer(peerId, pc) }
-        }
-        return pc
-    }
 
     fun handleOffer(fromUserId: String, type: String, sdp: String) {
         if (!initialized || disposed) return
         scope.launch {
             val pc = peers[fromUserId] ?: connectToPeer(fromUserId, initiateOffer = false) ?: return@launch
-            val desc = SessionDescription(
-                SessionDescription.Type.fromCanonicalForm(type),
-                sdp,
-            )
+            val parsedType = runCatching { SessionDescription.Type.fromCanonicalForm(type) }
+                .getOrDefault(SessionDescription.Type.OFFER)
+            val desc = SessionDescription(parsedType, sdp)
             val setOk = suspendSetRemoteDescription(pc, desc)
-            if (!setOk) return@launch
+            if (!setOk || disposed || peers[fromUserId] !== pc) return@launch
             flushPendingIce(fromUserId, pc)
 
             val answer = suspendCreateAnswer(pc) ?: return@launch
+            if (disposed || peers[fromUserId] !== pc) return@launch
             if (suspendSetLocalDescription(pc, answer)) {
                 callbacks.onSendAnswer(fromUserId, answer.type.canonicalForm(), answer.description)
             }
@@ -373,11 +396,10 @@ class TogetherVoiceEngine(
         if (!initialized || disposed) return
         val pc = peers[fromUserId] ?: return
         scope.launch {
-            val desc = SessionDescription(
-                SessionDescription.Type.fromCanonicalForm(type),
-                sdp,
-            )
-            if (suspendSetRemoteDescription(pc, desc)) {
+            val parsedType = runCatching { SessionDescription.Type.fromCanonicalForm(type) }
+                .getOrDefault(SessionDescription.Type.ANSWER)
+            val desc = SessionDescription(parsedType, sdp)
+            if (suspendSetRemoteDescription(pc, desc) && !disposed && peers[fromUserId] === pc) {
                 flushPendingIce(fromUserId, pc)
             }
         }
@@ -386,20 +408,26 @@ class TogetherVoiceEngine(
     fun handleIce(fromUserId: String, candidateStr: String, sdpMid: String?, sdpMLineIndex: Int) {
         if (!initialized || disposed) return
         val candidate = IceCandidate(sdpMid.orEmpty(), sdpMLineIndex, candidateStr)
-        val pc = peers[fromUserId]
-        if (pc == null || pc.remoteDescription == null) {
-            pendingIce.getOrPut(fromUserId) { mutableListOf() }.add(candidate)
-            return
+        synchronized(rtcLock) {
+            if (disposed) return
+            val pc = peers[fromUserId]
+            val hasRemote = pc != null && runCatching { pc.remoteDescription != null }.getOrDefault(false)
+            if (pc == null || !hasRemote) {
+                pendingIce.getOrPut(fromUserId) { mutableListOf() }.add(candidate)
+                return
+            }
+            runCatching { pc.addIceCandidate(candidate) }
         }
-        runCatching { pc.addIceCandidate(candidate) }
     }
 
-    @Synchronized
     private fun removePeer(peerId: String) {
-        remoteAudioTracks.remove(peerId)
-        pendingIce.remove(peerId)
-        remoteSpeaking.remove(peerId)
-        peers.remove(peerId)?.let { pc ->
+        val removed = synchronized(rtcLock) {
+            remoteAudioTracks.remove(peerId)
+            pendingIce.remove(peerId)
+            remoteSpeaking.remove(peerId)
+            peers.remove(peerId)
+        }
+        removed?.let { pc ->
             runCatching { pc.close() }
             runCatching { pc.dispose() }
         }
@@ -408,7 +436,10 @@ class TogetherVoiceEngine(
 
     private fun flushPendingIce(peerId: String, pc: PeerConnection) {
         val list = pendingIce.remove(peerId) ?: return
-        list.forEach { cand -> runCatching { pc.addIceCandidate(cand) } }
+        synchronized(rtcLock) {
+            if (disposed || peers[peerId] !== pc) return
+            list.forEach { cand -> runCatching { pc.addIceCandidate(cand) } }
+        }
     }
 
     private suspend fun createAndSendOffer(
@@ -416,6 +447,7 @@ class TogetherVoiceEngine(
         pc: PeerConnection,
         iceRestart: Boolean = false,
     ) {
+        if (disposed || peers[peerId] !== pc) return
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
@@ -424,6 +456,7 @@ class TogetherVoiceEngine(
             }
         }
         val offer = suspendCreateOffer(pc, constraints) ?: return
+        if (disposed || peers[peerId] !== pc) return
         if (suspendSetLocalDescription(pc, offer)) {
             callbacks.onSendOffer(peerId, offer.type.canonicalForm(), offer.description)
         }
@@ -434,12 +467,17 @@ class TogetherVoiceEngine(
         statsJob = scope.launch(Dispatchers.Default) {
             while (isActive && initialized && !disposed) {
                 delay(550L)
-                val snapshot = peers.entries.toList()
-                if (snapshot.isEmpty()) continue
+                val peerIds = peers.keys.toList()
+                if (peerIds.isEmpty()) continue
                 var measuredLocal = false
-                snapshot.forEach { (peerId, pc) ->
+                for (peerId in peerIds) {
+                    if (disposed) break
+                    val pc = synchronized(rtcLock) {
+                        if (disposed) null else peers[peerId]
+                    } ?: continue
                     runCatching {
                         pc.getStats { report ->
+                            if (disposed) return@getStats
                             var remoteLvl = 0.0
                             var localLvl = 0.0
                             for (stat in report.statsMap.values) {
@@ -477,31 +515,43 @@ class TogetherVoiceEngine(
         }
     }
 
-    @Synchronized
     fun release() {
-        if (disposed) return
-        disposed = true
-        initialized = false
-        statsJob?.cancel()
-        statsJob = null
+        val toClose: List<PeerConnection>
+        val localTrack: AudioTrack?
+        val src: AudioSource?
+        val adm: JavaAudioDeviceModule?
+        val fac: PeerConnectionFactory?
+        synchronized(rtcLock) {
+            if (disposed) return
+            disposed = true
+            initialized = false
+            statsJob?.cancel()
+            statsJob = null
 
-        remoteAudioTracks.clear()
-        pendingIce.clear()
-        remoteSpeaking.clear()
-        peers.values.forEach { pc ->
+            remoteAudioTracks.clear()
+            pendingIce.clear()
+            remoteSpeaking.clear()
+            toClose = peers.values.toList()
+            peers.clear()
+
+            localTrack = localAudioTrack
+            localAudioTrack = null
+            src = audioSource
+            audioSource = null
+            adm = audioDeviceModule
+            audioDeviceModule = null
+            fac = factory
+            factory = null
+        }
+
+        toClose.forEach { pc ->
             runCatching { pc.close() }
             runCatching { pc.dispose() }
         }
-        peers.clear()
-
-        runCatching { localAudioTrack?.dispose() }
-        localAudioTrack = null
-        runCatching { audioSource?.dispose() }
-        audioSource = null
-        runCatching { audioDeviceModule?.release() }
-        audioDeviceModule = null
-        runCatching { factory?.dispose() }
-        factory = null
+        runCatching { localTrack?.dispose() }
+        runCatching { src?.dispose() }
+        runCatching { adm?.release() }
+        runCatching { fac?.dispose() }
 
         restoreSystemAudioMode()
         callbacks.onVoiceReadyChanged(false)
@@ -510,54 +560,110 @@ class TogetherVoiceEngine(
     private suspend fun suspendCreateOffer(
         pc: PeerConnection,
         constraints: MediaConstraints,
-    ): SessionDescription? = suspendCoroutine { cont ->
-        pc.createOffer(
-            object : SdpObserverAdapter() {
-                override fun onCreateSuccess(desc: SessionDescription?) = cont.resume(desc)
-                override fun onCreateFailure(err: String?) = cont.resume(null)
-            },
-            constraints,
-        )
+    ): SessionDescription? = suspendCancellableCoroutine { cont ->
+        val resumed = AtomicBoolean(false)
+        fun finish(desc: SessionDescription?) {
+            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                cont.resume(desc)
+            }
+        }
+        synchronized(rtcLock) {
+            if (disposed) {
+                finish(null)
+                return@suspendCancellableCoroutine
+            }
+            runCatching {
+                pc.createOffer(
+                    object : SdpObserverAdapter() {
+                        override fun onCreateSuccess(desc: SessionDescription?) = finish(desc)
+                        override fun onCreateFailure(err: String?) = finish(null)
+                    },
+                    constraints,
+                )
+            }.onFailure { finish(null) }
+        }
     }
 
     private suspend fun suspendCreateAnswer(pc: PeerConnection): SessionDescription? =
-        suspendCoroutine { cont ->
-            pc.createAnswer(
-                object : SdpObserverAdapter() {
-                    override fun onCreateSuccess(desc: SessionDescription?) = cont.resume(desc)
-                    override fun onCreateFailure(err: String?) = cont.resume(null)
-                },
-                MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-                },
-            )
+        suspendCancellableCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            fun finish(desc: SessionDescription?) {
+                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                    cont.resume(desc)
+                }
+            }
+            synchronized(rtcLock) {
+                if (disposed) {
+                    finish(null)
+                    return@suspendCancellableCoroutine
+                }
+                runCatching {
+                    pc.createAnswer(
+                        object : SdpObserverAdapter() {
+                            override fun onCreateSuccess(desc: SessionDescription?) = finish(desc)
+                            override fun onCreateFailure(err: String?) = finish(null)
+                        },
+                        MediaConstraints().apply {
+                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+                        },
+                    )
+                }.onFailure { finish(null) }
+            }
         }
 
     private suspend fun suspendSetLocalDescription(
         pc: PeerConnection,
         desc: SessionDescription,
-    ): Boolean = suspendCoroutine { cont ->
-        pc.setLocalDescription(
-            object : SdpObserverAdapter() {
-                override fun onSetSuccess() = cont.resume(true)
-                override fun onSetFailure(err: String?) = cont.resume(false)
-            },
-            desc,
-        )
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        val resumed = AtomicBoolean(false)
+        fun finish(ok: Boolean) {
+            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                cont.resume(ok)
+            }
+        }
+        synchronized(rtcLock) {
+            if (disposed) {
+                finish(false)
+                return@suspendCancellableCoroutine
+            }
+            runCatching {
+                pc.setLocalDescription(
+                    object : SdpObserverAdapter() {
+                        override fun onSetSuccess() = finish(true)
+                        override fun onSetFailure(err: String?) = finish(false)
+                    },
+                    desc,
+                )
+            }.onFailure { finish(false) }
+        }
     }
 
     private suspend fun suspendSetRemoteDescription(
         pc: PeerConnection,
         desc: SessionDescription,
-    ): Boolean = suspendCoroutine { cont ->
-        pc.setRemoteDescription(
-            object : SdpObserverAdapter() {
-                override fun onSetSuccess() = cont.resume(true)
-                override fun onSetFailure(err: String?) = cont.resume(false)
-            },
-            desc,
-        )
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        val resumed = AtomicBoolean(false)
+        fun finish(ok: Boolean) {
+            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                cont.resume(ok)
+            }
+        }
+        synchronized(rtcLock) {
+            if (disposed) {
+                finish(false)
+                return@suspendCancellableCoroutine
+            }
+            runCatching {
+                pc.setRemoteDescription(
+                    object : SdpObserverAdapter() {
+                        override fun onSetSuccess() = finish(true)
+                        override fun onSetFailure(err: String?) = finish(false)
+                    },
+                    desc,
+                )
+            }.onFailure { finish(false) }
+        }
     }
 
     private open class SdpObserverAdapter : SdpObserver {

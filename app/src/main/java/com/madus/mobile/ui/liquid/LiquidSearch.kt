@@ -236,7 +236,7 @@ fun LiquidSearchScreen(
                         Spacer(Modifier.height(4.dp))
                     }
                 }
-                state.results.forEach { track ->
+                state.results.distinctBy { it.id }.forEach { track ->
                     item(key = track.id) {
                         LiquidTrackRow(
                             track = track,

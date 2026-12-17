@@ -153,6 +153,24 @@ class PlayerEngine(context: Context) {
      */
     var onPlayerError: ((PlaybackException) -> Unit)? = null
 
+    /** 一起听房间独占播放失败回调（主线程）。 */
+    var onRoomPlayerError: ((PlaybackException) -> Unit)? = null
+
+    @Volatile private var cachedPositionMs: Long = 0L
+    @Volatile private var cachedDurationMs: Long = 0L
+    @Volatile private var cachedIsPlaying: Boolean = false
+    @Volatile private var cachedIsBuffering: Boolean = false
+    @Volatile private var cachedPlaybackState: Int = Player.STATE_IDLE
+    @Volatile private var cachedSpeed: Float = 1.0f
+
+    private inline fun runOnMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
+
     val player: ExoPlayer = ExoPlayer.Builder(appContext)
         .setMediaSourceFactory(mediaSourceFactory)
         .setLoadControl(buildSafeLoadControl())
@@ -192,9 +210,13 @@ class PlayerEngine(context: Context) {
                             errorMessage = "播放失败：${error.errorCodeName}",
                         )
                     }
-                    // 交给 VM：清过期 CDN、重解析或跳下一首
+                    // 交给 VM / 一起听：清过期 CDN、重解析或跳下一首
                     mainHandler.post {
-                        onPlayerError?.invoke(error)
+                        if (roomModeActive.get()) {
+                            onRoomPlayerError?.invoke(error)
+                        } else {
+                            onPlayerError?.invoke(error)
+                        }
                     }
                 }
             })
@@ -278,13 +300,40 @@ class PlayerEngine(context: Context) {
         mainHandler.post { player.volume = v }
     }
 
-    fun currentPositionMs(): Long = player.currentPosition.coerceAtLeast(0L)
+    fun currentPositionMs(): Long =
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            player.currentPosition.coerceAtLeast(0L).also { cachedPositionMs = it }
+        } else {
+            cachedPositionMs
+        }
 
-    fun currentDurationMs(): Long = player.duration.takeIf { it > 0 } ?: 0L
+    fun currentDurationMs(): Long =
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            (player.duration.takeIf { it > 0 } ?: 0L).also { cachedDurationMs = it }
+        } else {
+            cachedDurationMs
+        }
 
-    fun isPlayerBuffering(): Boolean = player.playbackState == Player.STATE_BUFFERING
+    fun isPlayerBuffering(): Boolean =
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            (player.playbackState == Player.STATE_BUFFERING).also { cachedIsBuffering = it }
+        } else {
+            cachedIsBuffering
+        }
 
-    fun isPlayerPlaying(): Boolean = player.isPlaying
+    fun isPlayerPlaying(): Boolean =
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            player.isPlaying.also { cachedIsPlaying = it }
+        } else {
+            cachedIsPlaying
+        }
+
+    fun currentPlaybackState(): Int =
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            player.playbackState.also { cachedPlaybackState = it }
+        } else {
+            cachedPlaybackState
+        }
 
     /** @param minutes 0 = 取消 */
     fun setSleepTimerMinutes(minutes: Int) {
@@ -313,6 +362,10 @@ class PlayerEngine(context: Context) {
     }
 
     fun dispatch(command: PlayerCommand) {
+        runOnMain { dispatchOnMain(command) }
+    }
+
+    private fun dispatchOnMain(command: PlayerCommand) {
         when (command) {
             PlayerCommand.Play -> {
                 if (player.mediaItemCount > 0) player.play()
@@ -328,6 +381,11 @@ class PlayerEngine(context: Context) {
                 player.stop()
                 player.clearMediaItems()
                 queue = emptyList()
+                cachedPositionMs = 0L
+                cachedDurationMs = 0L
+                cachedIsPlaying = false
+                cachedIsBuffering = false
+                cachedPlaybackState = Player.STATE_IDLE
                 _state.value = PlaybackState(
                     current = null,
                     queue = emptyList(),
@@ -368,63 +426,79 @@ class PlayerEngine(context: Context) {
                 val dur = player.duration
                 val capped = if (dur > 0) target.coerceAtMost(dur) else target
                 player.seekTo(capped)
+                cachedPositionMs = capped
                 _state.update { it.copy(positionMs = capped, errorMessage = null) }
             }
             is PlayerCommand.PlayTrack -> playTrack(
                 command.track,
                 command.queue,
                 command.startPositionMs,
+                command.playWhenReady,
             )
         }
     }
 
     fun setRepeat(mode: RepeatMode) {
-        repeatMode = mode
-        player.repeatMode = when (mode) {
-            RepeatMode.OFF, RepeatMode.ALL -> Player.REPEAT_MODE_OFF
-            RepeatMode.ONE -> Player.REPEAT_MODE_ONE
+        runOnMain {
+            repeatMode = mode
+            player.repeatMode = when (mode) {
+                RepeatMode.OFF, RepeatMode.ALL -> Player.REPEAT_MODE_OFF
+                RepeatMode.ONE -> Player.REPEAT_MODE_ONE
+            }
+            _state.update { it.copy(repeatMode = mode) }
         }
-        _state.update { it.copy(repeatMode = mode) }
     }
 
     fun setShuffle(enabled: Boolean) {
-        shuffle = enabled
-        player.shuffleModeEnabled = false
-        _state.update { it.copy(shuffle = enabled) }
+        runOnMain {
+            shuffle = enabled
+            player.shuffleModeEnabled = false
+            _state.update { it.copy(shuffle = enabled) }
+        }
     }
 
     /** 播放倍速（1f 正常；菜单可选 0.75~10） */
     fun setPlaybackSpeed(speed: Float) {
         val s = speed.coerceIn(0.25f, 10.0f)
-        player.setPlaybackSpeed(s)
+        cachedSpeed = s
+        runOnMain { player.setPlaybackSpeed(s) }
     }
 
-    fun playbackSpeed(): Float = player.playbackParameters.speed
+    fun playbackSpeed(): Float =
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            player.playbackParameters.speed.also { cachedSpeed = it }
+        } else {
+            cachedSpeed
+        }
 
     /**
      * 点播瞬间先占位当前曲，避免 UI 还停在旧曲上（搜索点进清屏空白/错页）。
      */
     fun prepareTrack(track: Track, asVideo: Boolean = false) {
-        ending = false
-        queue = listOf(track)
-        _state.value = PlaybackState(
-            current = track.copy(isVideoStream = asVideo || track.isVideoStream),
-            queue = listOf(track),
-            isPlaying = false,
-            positionMs = 0L,
-            durationMs = track.durationMs,
-            isLoading = true,
-            errorMessage = null,
-            repeatMode = repeatMode,
-            shuffle = shuffle,
-        )
+        runOnMain {
+            ending = false
+            queue = listOf(track)
+            _state.value = PlaybackState(
+                current = track.copy(isVideoStream = asVideo || track.isVideoStream),
+                queue = listOf(track),
+                isPlaying = false,
+                positionMs = 0L,
+                durationMs = track.durationMs,
+                isLoading = true,
+                errorMessage = null,
+                repeatMode = repeatMode,
+                shuffle = shuffle,
+            )
+        }
     }
 
     fun release() {
-        stopTicker()
-        sleepJob?.cancel()
-        audioFx.release()
-        player.release()
+        runOnMain {
+            stopTicker()
+            sleepJob?.cancel()
+            audioFx.release()
+            player.release()
+        }
     }
 
     private fun handleEnded() {
@@ -447,7 +521,12 @@ class PlayerEngine(context: Context) {
         }
     }
 
-    private fun playTrack(track: Track, queueIn: List<Track>, startPositionMs: Long = 0L) {
+    private fun playTrack(
+        track: Track,
+        queueIn: List<Track>,
+        startPositionMs: Long = 0L,
+        playWhenReady: Boolean = true,
+    ) {
         ending = false
         val resolved = (if (queueIn.isEmpty()) listOf(track) else queueIn)
         queue = resolved
@@ -478,13 +557,20 @@ class PlayerEngine(context: Context) {
 
         player.setMediaItems(items, startIndex, startMs)
         player.prepare()
-        player.play()
+        if (playWhenReady) {
+            player.play()
+        } else {
+            player.pause()
+        }
         audioFx.attach(player.audioSessionId)
 
+        cachedPositionMs = startMs
+        cachedDurationMs = playable[startIndex].first.durationMs
+        cachedIsPlaying = playWhenReady
         _state.value = PlaybackState(
             current = playable[startIndex].first,
             queue = playable.map { it.first },
-            isPlaying = true,
+            isPlaying = playWhenReady,
             positionMs = startMs,
             durationMs = playable[startIndex].first.durationMs,
             isLoading = true,
@@ -504,16 +590,23 @@ class PlayerEngine(context: Context) {
             (current?.durationMs ?: 0L) > 0L -> current!!.durationMs
             else -> 0L
         }
-        val loading = player.playbackState == Player.STATE_BUFFERING ||
-            player.playbackState == Player.STATE_IDLE
+        val pbState = player.playbackState
+        val loading = pbState == Player.STATE_BUFFERING || pbState == Player.STATE_IDLE
+        val posMs = player.currentPosition.coerceAtLeast(0L)
+        val playing = player.isPlaying
+        cachedPositionMs = posMs
+        cachedDurationMs = duration
+        cachedIsPlaying = playing
+        cachedPlaybackState = pbState
+        cachedIsBuffering = pbState == Player.STATE_BUFFERING
         _state.update {
             it.copy(
                 current = current,
                 queue = queue,
-                isPlaying = player.isPlaying,
-                positionMs = player.currentPosition.coerceAtLeast(0L),
+                isPlaying = playing,
+                positionMs = posMs,
                 durationMs = duration,
-                isLoading = loading && player.playbackState == Player.STATE_BUFFERING,
+                isLoading = loading && pbState == Player.STATE_BUFFERING,
                 errorMessage = if (player.playerError != null) it.errorMessage else null,
                 repeatMode = repeatMode,
                 shuffle = shuffle,

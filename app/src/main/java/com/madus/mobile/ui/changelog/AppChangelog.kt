@@ -29,6 +29,20 @@ object AppChangelog {
 
     val entries: List<Entry> = listOf(
         Entry(
+            version = "1.22.8",
+            date = "2026-12-18",
+            changed = listOf(
+                "一起听升级 5 样本最小 RTT 校时、全员缓冲锁、平滑倍速闭环纠偏与倍速同步",
+                "新增 B 站流会话缓存与播放失败自动重解析，队友说话自动压低媒体音量",
+                "全屏视频支持倍速切换与平滑横向滚动弹幕",
+            ),
+            fixed = listOf(
+                "修复画境主题 Haze 递归渲染与壁纸解码引起的偶发黑屏闪退",
+                "修复列表重复 Key、全屏退出边缘冲突、播放器跨线程及 WebRTC 释放崩溃",
+                "修复一起听心跳/缓冲/WebRTC 信令协议错配与全屏拖动进度条卡顿",
+            ),
+        ),
+        Entry(
             version = "1.22.4",
             date = "2026-11-22",
             added = listOf(

@@ -7,7 +7,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowInsetsControllerCompat
@@ -34,7 +37,13 @@ fun MadusTheme(
     if (visualTheme == VisualTheme.Canvas) {
         // 壁纸当深底：字/图标永远浅色。透明 Scaffold 不会自己设 LocalContentColor，
         // 缺了这一层就会落到默认黑字，亮图上直接看不见。
-        val palette = remember(wallpaperPath, wallpaperStamp) { extractCanvasPalette(wallpaperPath) }
+        val palette by produceState(
+            initialValue = CanvasPalette.Fallback,
+            key1 = wallpaperPath,
+            key2 = wallpaperStamp,
+        ) {
+            value = withContext(Dispatchers.IO) { extractCanvasPalette(wallpaperPath) }
+        }
         val ink = CanvasPaper
         val dim = maxOf(wallpaperDim, palette.minDim, 0.52f)
         val accent = if (followWallpaperColor) palette.accent else CanvasGoldSoft

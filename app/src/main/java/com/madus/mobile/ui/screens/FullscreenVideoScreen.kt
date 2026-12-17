@@ -185,7 +185,6 @@ fun FullscreenVideoScreen(
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             val w = activity?.window
             if (w != null) {
-                WindowCompat.setDecorFitsSystemWindows(w, true)
                 WindowInsetsControllerCompat(w, view)
                     .show(WindowInsetsCompat.Type.systemBars())
             }

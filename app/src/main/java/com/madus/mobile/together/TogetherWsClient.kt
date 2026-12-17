@@ -65,6 +65,7 @@ class TogetherWsClient(
         val byUserId: String,
         val byNickname: String,
         val mediaInfo: TogetherPlaybackInfo?,
+        val senderId: String = "",
     )
 
     private val client = OkHttpClient.Builder()
@@ -102,6 +103,7 @@ class TogetherWsClient(
     private var reconnectJob: Job? = null
     private var pingJob: Job? = null
     private var connectionEpoch: Long = 0L
+    private val clockCalibrator = TogetherClockCalibrator()
 
     val isConnected: Boolean get() = ws != null && joined
 
@@ -155,28 +157,7 @@ class TogetherWsClient(
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
                 val raw = resp.body?.string().orEmpty()
-                val json = JSONObject(raw)
-                val arr = json.optJSONArray("iceServers") ?: JSONArray()
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val item = arr.optJSONObject(i) ?: continue
-                        val urls = mutableListOf<String>()
-                        val urlsAny = item.opt("urls")
-                        when (urlsAny) {
-                            is JSONArray -> for (j in 0 until urlsAny.length()) {
-                                urlsAny.optString(j).takeIf { it.isNotBlank() }?.let(urls::add)
-                            }
-                            is String -> if (urlsAny.isNotBlank()) urls.add(urlsAny)
-                        }
-                        if (urls.isEmpty()) continue
-                        val builder = PeerConnection.IceServer.builder(urls)
-                        val user = item.optString("username", "")
-                        val cred = item.optString("credential", "")
-                        if (user.isNotBlank()) builder.setUsername(user)
-                        if (cred.isNotBlank()) builder.setPassword(cred)
-                        add(builder.createIceServer())
-                    }
-                }
+                TogetherProtocolParser.parseTurnIceServers(raw)
             }
         }.getOrDefault(emptyList())
 
@@ -206,6 +187,7 @@ class TogetherWsClient(
         ws = null
         joined = false
         connecting = true
+        clockCalibrator.reset()
         val epoch = ++connectionEpoch
         listener.onConnecting(isReconnect)
 
@@ -283,12 +265,16 @@ class TogetherWsClient(
     private fun startPingLoop(epoch: Long) {
         pingJob?.cancel()
         pingJob = scope.launch(Dispatchers.IO) {
+            if (epoch == connectionEpoch && ws != null) {
+                send("PING", JSONObject().apply { put("clientTime", System.currentTimeMillis()) })
+                delay(1_000L)
+            }
             while (epoch == connectionEpoch && ws != null) {
                 send(
                     "PING",
                     JSONObject().apply { put("clientTime", System.currentTimeMillis()) },
                 )
-                delay(8_000L)
+                delay(5_000L)
             }
         }
     }
@@ -357,7 +343,7 @@ class TogetherWsClient(
 
     fun sendRtcOffer(targetUserId: String, type: String, sdp: String) {
         send(
-            "RTC_OFFER",
+            "WEBRTC_OFFER",
             JSONObject().apply {
                 put("targetUserId", targetUserId)
                 put(
@@ -373,7 +359,7 @@ class TogetherWsClient(
 
     fun sendRtcAnswer(targetUserId: String, type: String, sdp: String) {
         send(
-            "RTC_ANSWER",
+            "WEBRTC_ANSWER",
             JSONObject().apply {
                 put("targetUserId", targetUserId)
                 put(
@@ -389,7 +375,7 @@ class TogetherWsClient(
 
     fun sendRtcIce(targetUserId: String, candidate: String, sdpMid: String?, sdpMLineIndex: Int) {
         send(
-            "RTC_ICE",
+            "WEBRTC_ICE_CANDIDATE",
             JSONObject().apply {
                 put("targetUserId", targetUserId)
                 put(
@@ -469,6 +455,7 @@ class TogetherWsClient(
                 val serverTimeMs = payload.optLong("serverTime", System.currentTimeMillis())
                 val mediaObj = payload.optJSONObject("mediaInfo")
                 val mediaInfo = mediaObj?.let { parsePlayback(it, serverTimeMs) }
+                val byUid = payload.optString("byUserId", senderId)
                 listener.onSyncAction(
                     SyncActionMessage(
                         action = payload.optString("action", ""),
@@ -476,34 +463,40 @@ class TogetherWsClient(
                         playbackRate = payload.optDouble("playbackRate", 1.0).toFloat(),
                         isPlaying = payload.optBoolean("isPlaying", false),
                         serverTimeMs = serverTimeMs,
-                        byUserId = payload.optString("byUserId", ""),
+                        byUserId = byUid,
                         byNickname = payload.optString("byNickname", ""),
                         mediaInfo = mediaInfo,
+                        senderId = senderId.ifBlank { byUid },
                     ),
                 )
             }
             "HEARTBEAT_SYNC" -> {
                 val serverTimeMs = payload.optLong("serverTime", System.currentTimeMillis())
-                val playback = parsePlayback(payload.optJSONObject("playback"), serverTimeMs)
+                val playback = TogetherProtocolParser.parseHeartbeatPlayback(payload, serverTimeMs) { o, st ->
+                    parsePlayback(o, st)
+                }
                 val members = parseMembers(payload.optJSONArray("members"))
                 listener.onHeartbeatSync(playback, members, serverTimeMs)
             }
-            "BUFFER_WAIT" -> {
-                val arr = payload.optJSONArray("bufferingMembers") ?: JSONArray()
-                val names = buildList {
-                    for (i in 0 until arr.length()) {
-                        arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
-                    }
-                }
-                val pb = payload.optJSONObject("playback")?.let {
-                    parsePlayback(it, payload.optLong("serverTime", System.currentTimeMillis()))
-                }
+            "SYNC_PAUSE_FOR_BUFFER", "BUFFER_WAIT" -> {
+                val names = TogetherProtocolParser.parseBufferingMemberNames(payload)
+                val serverTimeMs = payload.optLong("serverTime", System.currentTimeMillis())
+                val pb = TogetherProtocolParser.parseBufferEventPlayback(
+                    payload = payload,
+                    serverTimeMs = serverTimeMs,
+                    defaultPlaying = false,
+                    nestedParser = ::parsePlayback,
+                )
                 listener.onBufferWait(names, pb)
             }
-            "BUFFER_RESUMED" -> {
-                val pb = payload.optJSONObject("playback")?.let {
-                    parsePlayback(it, payload.optLong("serverTime", System.currentTimeMillis()))
-                }
+            "SYNC_RESUME_FROM_BUFFER", "BUFFER_RESUMED" -> {
+                val serverTimeMs = payload.optLong("serverTime", System.currentTimeMillis())
+                val pb = TogetherProtocolParser.parseBufferEventPlayback(
+                    payload = payload,
+                    serverTimeMs = serverTimeMs,
+                    defaultPlaying = true,
+                    nestedParser = ::parsePlayback,
+                )
                 listener.onBufferResumed(pb)
             }
             "CHAT_MESSAGE" -> {
@@ -533,24 +526,24 @@ class TogetherWsClient(
                     byNickname = payload.optString("byNickname", ""),
                 )
             }
-            "RTC_OFFER" -> {
-                val from = payload.optString("fromUserId", senderId)
+            "WEBRTC_OFFER", "RTC_OFFER" -> {
+                val from = senderId.ifBlank { payload.optString("fromUserId", "") }
                 val sdpObj = payload.optJSONObject("sdp") ?: return
                 val sdp = sdpObj.optString("sdp", "")
                 if (from.isNotBlank() && sdp.isNotBlank()) {
                     listener.onRtcOffer(from, sdpObj.optString("type", "offer"), sdp)
                 }
             }
-            "RTC_ANSWER" -> {
-                val from = payload.optString("fromUserId", senderId)
+            "WEBRTC_ANSWER", "RTC_ANSWER" -> {
+                val from = senderId.ifBlank { payload.optString("fromUserId", "") }
                 val sdpObj = payload.optJSONObject("sdp") ?: return
                 val sdp = sdpObj.optString("sdp", "")
                 if (from.isNotBlank() && sdp.isNotBlank()) {
                     listener.onRtcAnswer(from, sdpObj.optString("type", "answer"), sdp)
                 }
             }
-            "RTC_ICE" -> {
-                val from = payload.optString("fromUserId", senderId)
+            "WEBRTC_ICE_CANDIDATE", "RTC_ICE" -> {
+                val from = senderId.ifBlank { payload.optString("fromUserId", "") }
                 val candObj = payload.optJSONObject("candidate") ?: return
                 val cand = candObj.optString("candidate", "")
                 if (from.isNotBlank() && cand.isNotBlank()) {
@@ -568,7 +561,7 @@ class TogetherWsClient(
                 val now = System.currentTimeMillis()
                 if (clientTime in 1L..now) {
                     val rtt = (now - clientTime).toInt().coerceAtLeast(1)
-                    val offset = serverTime - (clientTime + rtt / 2L)
+                    val offset = clockCalibrator.recordSample(clientTime, serverTime, now)
                     listener.onPong(rtt, offset)
                 }
             }
@@ -668,5 +661,138 @@ class TogetherWsClient(
     companion object {
         private const val TAG = "TogetherWsClient"
         private const val MAX_RECONNECT_ATTEMPTS = 6
+    }
+}
+
+/**
+ * Min-RTT clock offset estimator (SyncCinema style): retains up to 5 samples and
+ * picks the sample with the lowest RTT to avoid network-jitter spikes skewing sync.
+ */
+internal class TogetherClockCalibrator(private val maxSamples: Int = 5) {
+    private val samples = ArrayList<Pair<Int, Long>>(maxSamples)
+
+    @Synchronized
+    fun reset() {
+        samples.clear()
+    }
+
+    @Synchronized
+    fun recordSample(clientTimeMs: Long, serverTimeMs: Long, nowMs: Long): Long {
+        val rtt = (nowMs - clientTimeMs).toInt().coerceIn(1, 60_000)
+        val rawOffset = serverTimeMs - (clientTimeMs + rtt / 2L)
+        samples.add(rtt to rawOffset)
+        while (samples.size > maxSamples) {
+            samples.removeAt(0)
+        }
+        var best = samples[0]
+        for (i in 1 until samples.size) {
+            if (samples[i].first < best.first) {
+                best = samples[i]
+            }
+        }
+        return best.second
+    }
+}
+
+internal object TogetherProtocolParser {
+    fun parseHeartbeatPlayback(
+        payload: JSONObject,
+        serverTimeMs: Long,
+        nestedParser: (JSONObject, Long) -> TogetherPlaybackInfo,
+    ): TogetherPlaybackInfo {
+        val nested = payload.optJSONObject("playback")
+        if (nested != null) {
+            return nestedParser(nested, serverTimeMs)
+        }
+        return TogetherPlaybackInfo(
+            videoUrl = null,
+            isPlaying = payload.optBoolean("isPlaying", false),
+            anchorTimeSec = payload.optDouble("currentTime", 0.0).coerceAtLeast(0.0),
+            anchorServerTimeMs = serverTimeMs,
+            playbackRate = payload.optDouble("playbackRate", 1.0).toFloat().coerceIn(0.25f, 4.0f),
+        )
+    }
+
+    fun parseBufferingMemberNames(payload: JSONObject): List<String> {
+        val arr = payload.optJSONArray("bufferingMembers")
+        val names = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    when (val item = arr.opt(i)) {
+                        is JSONObject -> item.optString("nickname", "").trim()
+                            .takeIf { it.isNotBlank() }?.let(::add)
+                        is String -> item.trim().takeIf { it.isNotBlank() }?.let(::add)
+                    }
+                }
+            }
+        }
+        if (names.isNotEmpty()) return names
+        val fallback = payload.optString("nickname", "").trim()
+        return if (fallback.isNotBlank()) listOf(fallback) else emptyList()
+    }
+
+    fun parseBufferEventPlayback(
+        payload: JSONObject,
+        serverTimeMs: Long,
+        defaultPlaying: Boolean,
+        nestedParser: (JSONObject, Long) -> TogetherPlaybackInfo,
+    ): TogetherPlaybackInfo? {
+        val nested = payload.optJSONObject("playback")
+        if (nested != null) {
+            return nestedParser(nested, serverTimeMs)
+        }
+        if (!payload.has("currentTime") && !payload.has("isPlaying")) {
+            return null
+        }
+        return TogetherPlaybackInfo(
+            videoUrl = null,
+            isPlaying = payload.optBoolean("isPlaying", defaultPlaying),
+            anchorTimeSec = payload.optDouble("currentTime", 0.0).coerceAtLeast(0.0),
+            anchorServerTimeMs = serverTimeMs,
+            playbackRate = payload.optDouble("playbackRate", 1.0).toFloat().coerceIn(0.25f, 4.0f),
+        )
+    }
+
+    fun parseTurnIceServers(raw: String): List<PeerConnection.IceServer> {
+        if (raw.isBlank()) return emptyList()
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+        val result = mutableListOf<PeerConnection.IceServer>()
+
+        // 1. SyncCinema top-level format: { urls: [...], username, password, ttl }
+        val topUrls = extractUrls(json.opt("urls"))
+        if (topUrls.isNotEmpty()) {
+            val builder = PeerConnection.IceServer.builder(topUrls)
+            val user = json.optString("username", "")
+            val pass = json.optString("password", json.optString("credential", ""))
+            if (user.isNotBlank()) builder.setUsername(user)
+            if (pass.isNotBlank()) builder.setPassword(pass)
+            result.add(builder.createIceServer())
+        }
+
+        // 2. Legacy/standard { iceServers: [...] } array format
+        val arr = json.optJSONArray("iceServers")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val urls = extractUrls(item.opt("urls"))
+                if (urls.isEmpty()) continue
+                val builder = PeerConnection.IceServer.builder(urls)
+                val user = item.optString("username", "")
+                val cred = item.optString("credential", item.optString("password", ""))
+                if (user.isNotBlank()) builder.setUsername(user)
+                if (cred.isNotBlank()) builder.setPassword(cred)
+                result.add(builder.createIceServer())
+            }
+        }
+        return result
+    }
+
+    private fun extractUrls(urlsAny: Any?): List<String> = buildList {
+        when (urlsAny) {
+            is JSONArray -> for (j in 0 until urlsAny.length()) {
+                urlsAny.optString(j).takeIf { it.isNotBlank() }?.let(::add)
+            }
+            is String -> if (urlsAny.isNotBlank()) add(urlsAny)
+        }
     }
 }
